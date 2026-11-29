@@ -231,7 +231,12 @@ reciprocal_seed(void)
     const uint32_t program[] = { IMM(0x76, 129, 4), INS(0x42, 128, 129, 0), INS(0x42, 130, 129, 2), HALT };
     fixture        f         = machine(program, COUNT(program), 0);
     run_core(&f);
-    assert(f.core->scale == 3 && f.core->reg[128] == 1U << 28 && f.core->reg[130] == 1U << 30);
+    assert(f.core->scale == 3 && f.core->seed_index == 4096);
+    assert(f.core->reg[128] == 0x0ffd4000 && f.core->reg[130] == 0x3ff50000);
+    risc_seed_q(f.core, 0x15ddb16e);
+    assert(f.core->seed == 0x5da60000 && f.core->scale == 29 && f.core->pe.q == 0x15ddb16e);
+    risc_seed_q(f.core, UINT32_MAX);
+    assert(f.core->seed == 0x40000000 && f.core->scale == 32 && f.core->seed_index == 8191);
     risc_seed_q(f.core, 0);
     assert(f.core->seed == 0x7fea0000 && !f.core->scale && !f.core->pe.q);
     done(&f);

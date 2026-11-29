@@ -619,13 +619,10 @@ emit_call2_ret(emitter *e, const void *fn)
     emit_byte(e, 0x58 | (CORE & 7));
 }
 
-/* Inline seed_op(c, R8D). Clobbers RAX, R8 (and RDX if !save_dx, else preserves
-   RDX). Note: caller puts x in R8D! */
+/* Inline seed_op(c, R8D). Clobbers RAX, RCX and R8. */
 static void
-emit_seed_op(emitter *e, bool save_dx)
+emit_seed_op(emitter *e)
 {
-    if (save_dx)
-        emit_byte(e, 0x50 | DX);
     rr(e, 0x85, R8, R8, false);
     opcode(e, 0x0f85);
     uint8_t *nonzero = e->pos;
@@ -647,13 +644,19 @@ emit_seed_op(emitter *e, bool save_dx)
     rr(e, 0x89, R8, AX, false);
     shift(e, 5, AX, 19, false);
     core_mem(e, 0x89, AX, CORE_FIELD(seed_index), false);
-    imm(e, DX, 0x40000000);
-    rr(e, 0x31, AX, AX, false);
-    rr(e, 0xf7, 6, R8, false);     /* div r8d -> eax = (1ULL << 62) / x_norm */
+    alu_imm(e, 5, AX, SEED_INDEX_BASE);
+    rex(e, true, 0, 0, R8);
+    emit_byte(e, 0xb8 | (R8 & 7));
+    uint64_t table = (uintptr_t) verite_seed_table;
+    memcpy(e->pos, &table, sizeof(table));
+    e->pos += sizeof(table);
+    rex(e, false, AX, AX, R8);
+    opcode(e, 0x0fb7); /* movzx eax, word [r8 + rax * 2] */
+    emit_byte(e, 4 | ((AX & 7) << 3));
+    emit_byte(e, 0x40 | ((AX & 7) << 3) | (R8 & 7));
+    shift(e, 4, AX, SEED_VALUE_SHIFT, false);
     core_mem(e, 0x89, AX, CORE_FIELD(seed), false);
     rel32(done, e->pos);
-    if (save_dx)
-        emit_byte(e, 0x58 | DX);
 }
 
 /* EAX = clamp(EAX >> 16, 0, 255). Clobbers ECX. */
@@ -755,7 +758,7 @@ emit_param(emitter *e, pixel_param param, bool save_dx)
         case P_Q:
             core_mem(e, 0x89, AX, PE(q), false);
             rr(e, 0x89, AX, R8, false);
-            emit_seed_op(e, save_dx);
+            emit_seed_op(e);
             break;
         case P_R:
         case P_G:
@@ -1212,7 +1215,7 @@ emit_integer(emitter *e, uint32_t ir, uint32_t pc, bool save_dx, uint8_t **fifo_
 
     if (op == 0x42 || op == 0x53) {
         read_reg(e, R8, s2);
-        emit_seed_op(e, save_dx);
+        emit_seed_op(e);
         if (op == 0x42)
             imm(e, CX, s1);
         else

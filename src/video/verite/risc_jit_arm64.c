@@ -464,8 +464,10 @@ emit_seed_op(emitter *e)
     a64_shiftv(e, A64_LSL, false, DX2, DX2, A64_IP0);
     a64_shift_imm(e, A64_LSR, false, A64_IP0, DX2, 19);
     core_ld(e, A64_STR_W, A64_IP0, CORE_FIELD(seed_index));
-    a64_mov_imm(e, true, A64_IP0, UINT64_C(1) << 62);
-    a64_udiv(e, true, DX2, A64_IP0, DX2); /* X2 = (1ULL << 62) / (uint64_t)(uint32_t)x_norm */
+    a64_alu_imm(e, A64_SUB, false, A64_IP0, A64_IP0, SEED_INDEX_BASE);
+    a64_mov_imm(e, true, A64_IP1, (uintptr_t) verite_seed_table);
+    a64_ldst_reg(e, A64_LDRH, DX2, A64_IP1, A64_IP0, A64_UXTW, true);
+    a64_shift_imm(e, A64_LSL, false, DX2, DX2, SEED_VALUE_SHIFT);
     core_ld(e, A64_STR_W, DX2, CORE_FIELD(seed));
     a64_land(done, e->p);
 }

@@ -58,6 +58,8 @@ enum { IN_FIFO  = 32,
        ROM_SIZE = 128 * 1024 };
 #define RESET_PC    UINT32_C(0xfffffff0)
 #define SEED_ZERO   UINT32_C(0x7fea0000)
+enum { SEED_INDEX_BASE = 4096, SEED_VALUE_SHIFT = 17 };
+extern const uint16_t verite_seed_table[SEED_INDEX_BASE];
 #define LOCAL_END   UINT32_C(0x01000000)
 #define RISC_RA     254
 

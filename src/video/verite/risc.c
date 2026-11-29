@@ -238,6 +238,10 @@ clz32(uint32_t x)
 #endif
 }
 
+const uint16_t verite_seed_table[SEED_INDEX_BASE] = {
+#include "seed_table.inc"
+};
+
 static void
 seed_op(verite_core *c, uint32_t x)
 {
@@ -250,7 +254,7 @@ seed_op(verite_core *c, uint32_t x)
     x <<= leading;
     c->scale      = 32 - leading;
     c->seed_index = x >> 19;
-    c->seed       = (UINT64_C(1) << 62) / x;
+    c->seed       = (uint32_t) verite_seed_table[c->seed_index - SEED_INDEX_BASE] << SEED_VALUE_SHIFT;
 }
 
 /* A Q step seeds the reciprocal unit before latching Q. Native blocks call this. */
