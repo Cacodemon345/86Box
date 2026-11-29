@@ -57,6 +57,7 @@ enum { IN_FIFO  = 32,
        OUT_FIFO = 8,
        ROM_SIZE = 128 * 1024 };
 #define RESET_PC    UINT32_C(0xfffffff0)
+#define SEED_ZERO   UINT32_C(0x7fea0000)
 #define LOCAL_END   UINT32_C(0x01000000)
 #define RISC_RA     254
 
@@ -161,7 +162,7 @@ typedef struct verite_draw_site {
     uint32_t        ir, lo, hi;
     void           *fn;
     const uint32_t *values, *deltas;
-    uint32_t       *dest; /* write-back for single draws, or NULL */
+    uint32_t       *dest; /* writeback to general-purpose registers, or NULL */
 } verite_draw_site;
 
 typedef char verite_site_key_layout[

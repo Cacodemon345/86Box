@@ -232,6 +232,8 @@ reciprocal_seed(void)
     fixture        f         = machine(program, COUNT(program), 0);
     run_core(&f);
     assert(f.core->scale == 3 && f.core->reg[128] == 1U << 28 && f.core->reg[130] == 1U << 30);
+    risc_seed_q(f.core, 0);
+    assert(f.core->seed == 0x7fea0000 && !f.core->scale && !f.core->pe.q);
     done(&f);
 }
 
@@ -298,6 +300,13 @@ parallel_xor_blit(void)
     pixel_draw_parallel(f.core, 0xe1, 200, 202, 204, f.mem);
     for (unsigned x = 0; x < 4; x++)
         assert(mem_read16(f.mem, 0x10000 + 2 * x) == ((0x100 + x) ^ 0xff));
+
+    pe->dst_mode |= DST_READ_DISABLE;
+    pe->dst_color = 0x11223344;
+    for (unsigned x = 0; x < 4; x++)
+        pixel_parallel(f.core, x, 0, x, 0, f.mem);
+    for (unsigned x = 0; x < 4; x++)
+        assert(mem_read16(f.mem, 0x10000 + 2 * x) == ((0x100 + x) ^ (x & 1 ? 0x3344 : 0x1122)));
     done(&f);
 }
 
@@ -318,6 +327,7 @@ parameter_iteration(void)
     assert(mem_read32(f.mem, 0x10000) == 0xff0a0000);
     assert(mem_read32(f.mem, 0x10004) == 0xff1e0000);
     assert(mem_read32(f.mem, 0x10008) == 0xff320000 && !pe->cnt);
+    assert(f.core->reg[192] == 3U << 16 && f.core->reg[193] == 70U << 16);
     pe->cnt = 1;
     pixel_draw_param(f.core, 0xf0, 192, 160, 176, f.mem);
     assert(f.core->reg[192] == 1U << 16 && f.core->reg[193] == 30U << 16);
@@ -342,6 +352,16 @@ five_pair_alignment(void)
     assert(mem_read32(f.mem, 0x10000) == 0xff14283c && !f.core->pe.cnt);
     assert(f.core->reg[192] == 1U << 16 && f.core->reg[193] == 22U << 16);
     assert(f.core->reg[200] == 49U << 16 && f.core->reg[201] == 70U << 16);
+
+    /* A fully clipped repeated draw still writes the whole overlapping group. */
+    f.core->pe.scissor_x = 0;
+    f.core->pe.cnt = 3;
+    f.core->reg[176] = UINT32_MAX;
+    pixel_draw_param(f.core, 0xfd, 167, 167, 183, f.mem);
+    assert(!f.core->pe.cnt && f.core->reg[160] == UINT32_MAX - 2);
+    assert(f.core->reg[161] == 26U << 16 && f.core->reg[169] == 90U << 16);
+    pixel_draw_param(f.core, 0xfd, 167, 167, 183, f.mem);
+    assert(f.core->reg[160] == UINT32_MAX - 2 && f.core->reg[169] == 90U << 16);
     done(&f);
 }
 
@@ -502,6 +522,20 @@ raster_ops(void)
     assert(rop(0xc, 0xf0, 0xaa) == 0xf0 && rop(0x6, 0xf0, 0xaa) == 0x5a);
     assert(rop(0x8, 0xf0, 0xaa) == 0xa0 && rop(0xa, 0xf0, 0xaa) == 0xaa);
     assert(!rop_reads(0xc) && !rop_reads(3) && rop_reads(6) && rop_reads(0xa));
+
+    fixture f = machine(NULL, 0, 0);
+    pixel_engine *pe = &f.core->pe;
+    pe->dst_fmt      = 12;
+    pe->dst_mode     = 6 | DST_BGR | DST_READ_DISABLE;
+    pe->dst_color    = 0xff123456;
+    pe->fg           = 0xff112233;
+    pe->pmask        = 0xffffff00;
+    mem_write32(f.mem, 0, 0xaabbccdd);
+    pixel_span span;
+    pixel_span_init(&span, pe, false);
+    pixel_full(f.core, 0, 0, &span, f.mem);
+    assert(mem_read32(f.mem, 0) == 0x006516dd);
+    done(&f);
 }
 
 static void
@@ -531,6 +565,8 @@ pixel_formats(void)
                   0, true)
            == 0x04030201);
     check_color(decode(1, 0xe3, false, false), 255, 0, 255, 255);
+    check_color(decode(1, 0xc0, true, false), 0, 0, 255, 255);
+    assert(encode(1, argb(0xffff00ff), 0, true) == 0xc7);
     static const unsigned bits_list[] = { 2, 3, 4, 5, 6 };
     for (unsigned bi = 0; bi < COUNT(bits_list); bi++) {
         unsigned bits = bits_list[bi];
@@ -1020,6 +1056,22 @@ bilinear_unpadded_565(void)
 }
 
 static void
+packed_yuv_clamp(void)
+{
+    uint8_t       data[8] = { 0 };
+    verite_memory mem     = { data, sizeof(data) - 1 };
+    pixel_engine  pe;
+    pixel_reset(&pe);
+    pe.src_mode = 13 | SRC_U_CLAMP;
+    pe.u_mask   = 0;
+    mem_write32(mem, 0, 0x1280f280);
+    check_color(sample(&pe, 0x10000, 0, mem), 128, 18, 128, 255);
+    pe.src_mode |= SRC_FILTER;
+    check_color(sample(&pe, -0x8000, 0, mem), 128, 18, 128, 255);
+    check_color(sample(&pe, 0x18000, 0, mem), 128, 129, 128, 255);
+}
+
+static void
 bilinear_matches_nearest_taps(void)
 {
     uint8_t data[512];
@@ -1045,8 +1097,11 @@ bilinear_matches_nearest_taps(void)
             for (unsigned y = 0; y < COUNT(coords); y++) {
                 for (unsigned x = 0; x < COUNT(coords); x++) {
                     int32_t u = coords[x], v = coords[y];
-                    int32_t fu = (u >> 8) & 255, fv = (v >> 8) & 255;
+                    int32_t adjusted = (modes[mode] == 13 && (edge & 1) && u > 0) ? u - 1 : u;
+                    int32_t fu = (adjusted >> 8) & 255, fv = (v >> 8) & 255;
                     int32_t u0 = (u >> 16) * 65536, v0 = (v >> 16) * 65536;
+                    if (modes[mode] == 13 && (edge & 1))
+                        u0 = (adjusted >> 16) * 65536 + 1;
                     color taps[] = { sample(&pe, u0, v0, mem), sample(&pe, u0 + 65536, v0, mem),
                                      sample(&pe, u0, v0 + 65536, mem), sample(&pe, u0 + 65536, v0 + 65536, mem) };
                     pe.src_mode |= SRC_FILTER;
@@ -1055,7 +1110,9 @@ bilinear_matches_nearest_taps(void)
                     for (unsigned k = 0; k < 4; k++) {
                         int32_t top = taps[0].channel[k] * (256 - fu) + taps[1].channel[k] * fu;
                         int32_t bot = taps[2].channel[k] * (256 - fu) + taps[3].channel[k] * fu;
-                        assert(filtered.channel[k] == (top * (256 - fv) + bot * fv + 32768) / 65536);
+                        top = (top + 128) / 256;
+                        bot = (bot + 128) / 256;
+                        assert(filtered.channel[k] == (top * (256 - fv) + bot * fv + 128) / 256);
                     }
                 }
             }
@@ -1376,7 +1433,7 @@ jit_pixel_ops(void)
     jit_program(&a, &b, param, COUNT(param));
     assert(jit_compare(&a, &b, 64) == 5);
     assert(mem_read32(a.mem, 0x10008) == 0xff320000 && !a.core->pe.cnt);
-    assert(a.core->pc == 24 && a.core->reg[193] == 0);
+    assert(a.core->pc == 24 && a.core->reg[193] == (70U << 16));
 
     /* Draws from the input FIFO stay in the interpreter. */
     static const uint32_t fifo[] = { IMM(0x76, 200, 1), INS(0xf0, 192, 32, 32), HALT };
@@ -1728,6 +1785,7 @@ main(void)
     parallel_copy_word_paths();
     param_span_matches();
     bilinear_unpadded_565();
+    packed_yuv_clamp();
     bilinear_matches_nearest_taps();
     puts("Vérité regression cases passed");
 #ifdef VERITE_JIT

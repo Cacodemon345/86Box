@@ -514,9 +514,15 @@ emit_sample(as *a, unsigned fmt, uint32_t src_mode, bool single)
         A64_VMLA(a, V4H, 0, 1, WU1); /* h0 */
         A64_VMUL(a, V4H, 4, 4, WU0);
         A64_VMLA(a, V4H, 4, 5, WU1); /* h1 */
-        a64_umull(a, 0, 0, WV0);
-        a64_umlal(a, 0, 4, WV1);
-        a64_shrn(a, true, 3, 0, 16);
+        a64_ldst(a, A64_LDR_D, 1, KC, KF(k128));
+        A64_VADD(a, V4H, 0, 0, 1);
+        A64_VADD(a, V4H, 4, 4, 1);
+        a64_ushr4h(a, 0, 0, 8);
+        a64_ushr4h(a, 4, 4, 8);
+        A64_VMUL(a, V4H, 3, 0, WV0);
+        A64_VMLA(a, V4H, 3, 4, WV1);
+        A64_VADD(a, V4H, 3, 3, 1);
+        a64_ushr4h(a, 3, 3, 8);
     }
     if (fmt == 12) {
         a64_umov(a, AX, 3, 0);
@@ -591,15 +597,14 @@ emit_fog(as *a, int src_f)
         a64_ldst(a, A64_LDR_D, 0, CTX, CTXF(fog_f));
     }
     a64_ldst(a, A64_LDR_D, 1, CTX, CTXF(fog));
-    A64_VUABD(a, V4H, 3, 2, 1);
-    A64_VCMGT(a, V4H, 4, 1, 2);
-    A64_VMUL(a, V4H, 3, 3, 0);
-    a64_umull(a, 0, 3, K8081);
-    a64_shrn(a, false, 3, 0, 16);
-    a64_ushr4h(a, 3, 3, 7);
-    A64_VEOR(a, 3, 3, 4);
-    A64_VSUB(a, V4H, 3, 3, 4);
-    A64_VADD(a, V4H, 3, 3, 1);
+    a64_mov_imm(a, false, AX, 256);
+    a64_dup(a, true, 3, AX);
+    A64_VSUB(a, V4H, 3, 3, 0);
+    A64_VMUL(a, V4H, 3, 3, 1);
+    A64_VMLA(a, V4H, 3, 2, 0);
+    a64_ldst(a, A64_LDR_D, 0, KC, KF(k128));
+    A64_VADD(a, V4H, 3, 3, 0);
+    a64_ushr4h(a, 3, 3, 8);
     A64_VAND(a, 3, 3, KRGB);
     A64_VAND(a, 2, 2, KALPHA);
     A64_VORR(a, 2, 2, 3);
@@ -947,12 +952,9 @@ compile(as *a, const span_key *k)
 
     for (unsigned axis = 0; axis < 2; axis++) {
         LD(AX, PE, axis ? PEF(scissor_y) : PEF(scissor_x));
-        a64_ubfx(a, false, CX, AX, 16, 12);
+        a64_shift_imm(a, A64_ASR, false, CX, AX, 16);
         ST(CX, CTX, CTXF(scissor[0]) + 8 * (int32_t) axis);
-        a64_ubfx(a, false, AX, AX, 0, 12);
-        a64_mov_imm(a, false, CX, 2048);
-        a64_cmp(a, false, AX, CX);
-        a64_csel(a, false, AX, CX, AX, A64_GT);
+        a64_ubfx(a, false, AX, AX, 0, 16);
         ST(AX, CTX, CTXF(scissor[1]) + 8 * (int32_t) axis);
     }
 
@@ -1050,8 +1052,6 @@ compile(as *a, const span_key *k)
             ST(AX, PE, PEF(q));
         }
         for (unsigned i = 0; i < count; i++) {
-            if (params[i] == P_NONE && !single)
-                continue;
             LD(AX, CTX, CTXF(deltas[0]) + 4 * (int32_t) i);
             LD(DX, CTX, CTXF(values[0]) + 4 * (int32_t) i);
             a64_madd(a, false, AX, AX, CX, DX);
@@ -1304,19 +1304,19 @@ compile(as *a, const span_key *k)
             a64_vmov(a, 2, 3);
         else if (func == 3) {
             A64_VMUL(a, V4H, 2, 2, 3);
-            A64_VADD(a, V4H, 2, 2, K127);
-            a64_umull(a, 0, 2, K8081);
-            a64_shrn(a, false, 2, 0, 16);
-            a64_ushr4h(a, 2, 2, 7);
+            a64_ldst(a, A64_LDR_D, 0, KC, KF(k128));
+            A64_VADD(a, V4H, 2, 2, 0);
+            a64_ushr4h(a, 2, 2, 8);
         } else if (func == 2) {
             a64_dup_lane(a, 0, 3, 3);
-            A64_VSUB(a, V4H, 1, K255, 0);
+            a64_mov_imm(a, false, AX, 256);
+            a64_dup(a, true, 1, AX);
+            A64_VSUB(a, V4H, 1, 1, 0);
             A64_VMUL(a, V4H, 0, 0, 3);
             A64_VMLA(a, V4H, 0, 1, 2);
-            A64_VADD(a, V4H, 0, 0, K127);
-            a64_umull(a, 1, 0, K8081);
-            a64_shrn(a, false, 0, 1, 16);
-            a64_ushr4h(a, 0, 0, 7);
+            a64_ldst(a, A64_LDR_D, 1, KC, KF(k128));
+            A64_VADD(a, V4H, 0, 0, 1);
+            a64_ushr4h(a, 0, 0, 8);
             A64_VAND(a, 0, 0, KRGB);
             A64_VAND(a, 2, 2, KALPHA);
             A64_VORR(a, 2, 2, 0);
@@ -1410,8 +1410,6 @@ compile(as *a, const span_key *k)
         ST(CX, PE, PEF(x_shadow));
     }
     for (unsigned i = 0; i < count; i++) {
-        if (params[i] == P_NONE && !single)
-            continue;
         LD(AX, CTX, CTXF(values[0]) + 4 * (int32_t) i);
         LD(CX, CTX, CTXF(deltas[0]) + 4 * (int32_t) i);
         a64_rrr(a, A64_ADD, false, AX, AX, CX);
@@ -1472,8 +1470,6 @@ compile(as *a, const span_key *k)
         LD(CX, CTX, CTXF(tail));
         uint8_t *no_tail = a64_cbz(a, false, false, CX);
         for (unsigned i = 0; i < count; i++) {
-            if (params[i] == P_NONE && !single)
-                continue;
             LD(AX, CTX, CTXF(deltas[0]) + 4 * (int32_t) i);
             LD(DX, CTX, CTXF(values[0]) + 4 * (int32_t) i);
             a64_madd(a, false, AX, AX, CX, DX);
@@ -1504,8 +1500,6 @@ compile(as *a, const span_key *k)
     if (preclip_ff)
         a64_land(preclip_ff, a->p);
     for (unsigned i = 0; i < count; i++) {
-        if (params[i] == P_NONE && !single)
-            continue;
         LD(AX, CTX, CTXF(deltas[0]) + 4 * (int32_t) i);
         LD(DX, CTX, CTXF(values[0]) + 4 * (int32_t) i);
         a64_madd(a, false, AX, AX, COUNT, DX);
@@ -1532,7 +1526,7 @@ compile(as *a, const span_key *k)
         a64_cset(a, false, DREW, A64_NE);
     }
 
-    if (single) {
+    {
         a64_ldst(a, A64_LDR_X, CX, CTX, CTXF(site));
         a64_ldst(a, A64_LDR_X, CX, CX, offsetof(verite_draw_site, dest));
         uint8_t *no_dest = a64_cbz(a, false, true, CX);
@@ -1541,6 +1535,8 @@ compile(as *a, const span_key *k)
             ST(AX, CX, 4 * (int32_t) i);
         }
         a64_land(no_dest, a->p);
+    }
+    if (single) {
         LD(AX, CTX, CTXF(cnt));
         a64_alu_imm(a, A64_SUB, false, AX, AX, 1);
         ST(AX, PE, PEF(cnt));

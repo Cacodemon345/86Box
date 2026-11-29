@@ -60,11 +60,11 @@ typedef char span_ctx_aligned[offsetof(span_ctx, deltas) % 16 == 0 && offsetof(s
 /* Per-state SSE constants, placed before the span's code and addressed
    RIP-relative. Vectors hold words R, G, B, A twice. */
 typedef struct {
-    uint16_t k127[8], k128[8], k8081[8], k255[8];
+    uint16_t k127[8], k128[8], k8081[8], k255[8], k256[8];
     uint16_t shift[8]; /* x >> (8 - n) as a pmulhuw multiplier, n the field width */
     uint16_t pos[8];   /* the field's position as a pmullw multiplier */
     uint16_t ones[8], rgb[8], alpha[8], alpha255[8];
-    uint32_t bias[4], round[4];
+    uint32_t round[4];
     uint16_t dither[16][8]; /* (dither_table[i] << 4) >> n */
     uint32_t black, pad;
     double   two24;
@@ -724,14 +724,17 @@ emit_sample(as *a, unsigned fmt, uint32_t src_mode, const span_consts *k, bool s
     sse(a, P66, PUNPCKLBW, 4, 1);
     sse(a, P66, PMADDWD, 0, 3);
     sse(a, P66, PMADDWD, 4, 3);
+    sse_rip(a, P66, PADDD, 0, k->round);
+    sse_rip(a, P66, PADDD, 4, k->round);
+    sse_i(a, P66, PSHIFTD, SH_SRL, 0, 8);
+    sse_i(a, P66, PSHIFTD, SH_SRL, 4, 8);
     sse_i(a, P66, PSHIFTD, SH_SLL, 4, 16);
     sse(a, P66, POR, 0, 4); /* h0 | h1 << 16 */
-    sse_rip(a, P66, PXOR, 0, k->bias);
     sse(a, P66, MOVD_TO, 3, R11);
     sse_i(a, P66, PSHUFD, 3, 3, 0);
     sse(a, P66, PMADDWD, 3, 0);
     sse_rip(a, P66, PADDD, 3, k->round);
-    sse_i(a, P66, PSHIFTD, SH_SRL, 3, 16);
+    sse_i(a, P66, PSHIFTD, SH_SRL, 3, 8);
     sse(a, P66, PACKSSDW, 3, 3);
     if (fmt == 12)
         sse_i(a, PF2, PSHUFD, 3, 3, 0xc6);
@@ -820,18 +823,12 @@ emit_fog(as *a, const span_consts *kc, int src_f)
     }
     sse_m(a, PF3, MOVD_FROM, 1, CTX, NO_INDEX, 0, CTXF(fog));
     sse(a, P66, MOVDQA, 3, 2);
-    sse(a, P66, PSUBUSW, 3, 1); /* max(c - fog, 0) */
-    sse(a, P66, MOVDQA, 4, 1);
-    sse(a, P66, PSUBUSW, 4, 2); /* max(fog - c, 0) */
-    sse(a, P66, POR, 3, 4);     /* abs(c - fog) */
-    sse(a, P66, MOVDQA, 4, 1);
-    sse(a, P66, PCMPGTW, 4, 2); /* (fog > c) ? 0xffff : 0 */
+    sse(a, P66, PSUBW, 3, 1);
     sse(a, P66, PMULLW, 3, 0);
-    sse_rip(a, P66, PMULHUW, 3, kc->k8081);
-    sse_i(a, P66, PSHIFTW, SH_SRL, 3, 7);
-    sse(a, P66, PXOR, 3, 4);
-    sse(a, P66, PSUBW, 3, 4);
+    sse_i(a, P66, PSHIFTW, SH_SLL, 1, 8);
     sse(a, P66, PADDW, 3, 1);
+    sse_rip(a, P66, PADDW, 3, kc->k128);
+    sse_i(a, P66, PSHIFTW, SH_SRL, 3, 8);
     sse_rip(a, P66, PAND, 3, kc->rgb);
     sse_rip(a, P66, PAND, 2, kc->alpha);
     sse(a, P66, POR, 2, 3);
@@ -1038,6 +1035,7 @@ build_consts(span_consts *c, const span_key *k)
         c->k128[l]       = 128;
         c->k8081[l]      = 0x8081;
         c->k255[l]       = 255;
+        c->k256[l]       = 256;
         c->shift[l]      = on ? 1U << (8 + n) : 0;
         c->pos[l]        = on ? 1U << p : 0;
         c->ones[l]       = 1;
@@ -1048,8 +1046,7 @@ build_consts(span_consts *c, const span_key *k)
             c->dither[i][l] = on ? (dither_table[i] << 4) >> n : 0;
     }
     for (unsigned l = 0; l < 4; l++) {
-        c->bias[l]  = 0x80008000;
-        c->round[l] = 0x00808000;
+        c->round[l] = 128;
     }
     c->black = k->src_mode & SRC_CHROMA_BLACK_YUV ? 128 | 16 << 8 | 128 << 16 : 0;
     c->two24 = 16777216.0;
@@ -1223,17 +1220,13 @@ compile(as *a, const span_key *k)
         if (params[i] == P_U || params[i] == P_V)
             emit_uv_mask(a, params[i], k->src_mode);
 
-    /* Unpack scissor bounds [lo, min(hi, 2048)). */
+    /* Scissor minima are signed and maxima are unsigned. */
     for (unsigned axis = 0; axis < 2; axis++) {
         LD(RAX, PE, axis ? PEF(scissor_y) : PEF(scissor_x));
         MOV(RCX, RAX);
-        shift_ri(a, 5, RCX, 16, false);
-        alu_ri(a, 4, RCX, 0xfff);
+        shift_ri(a, 7, RCX, 16, false);
         ST(RCX, CTX, CTXF(scissor[0]) + 8 * (int32_t) axis);
-        alu_ri(a, 4, RAX, 0xfff);
-        mov_ri(a, RCX, 2048);
-        rr(a, 0x39, RCX, RAX, false);
-        rr(a, 0x0f4f, RAX, RCX, false);
+        alu_ri(a, 4, RAX, 0xffff);
         ST(RAX, CTX, CTXF(scissor[1]) + 8 * (int32_t) axis);
     }
     rm(a, 0xc7, 0, CTX, NO_INDEX, CTXF(zero), false, false);
@@ -1343,8 +1336,6 @@ compile(as *a, const span_key *k)
             ST(RAX, PE, PEF(q));
         }
         for (unsigned i = 0; i < count; i++) {
-            if (params[i] == P_NONE && !single)
-                continue;
             LD(RAX, CTX, CTXF(deltas[0]) + 4 * (int32_t) i);
             rr(a, 0x0faf, RAX, RCX, false);
             rm(a, 0x01, RAX, CTX, NO_INDEX, CTXF(values[0]) + 4 * (int32_t) i, false, false);
@@ -1598,19 +1589,17 @@ compile(as *a, const span_key *k)
             sse(a, P66, MOVDQA, 2, 3);
         else if (func == 3) {
             sse(a, P66, PMULLW, 2, 3);
-            sse_rip(a, P66, PADDW, 2, kc->k127);
-            sse_rip(a, P66, PMULHUW, 2, kc->k8081);
-            sse_i(a, P66, PSHIFTW, SH_SRL, 2, 7);
+            sse_rip(a, P66, PADDW, 2, kc->k128);
+            sse_i(a, P66, PSHIFTW, SH_SRL, 2, 8);
         } else if (func == 2) {
             sse_i(a, PF2, PSHUFD, 0, 3, 0xff);
-            sse_rip(a, P66, MOVDQA, 1, kc->k255);
+            sse_rip(a, P66, MOVDQA, 1, kc->k256);
             sse(a, P66, PSUBW, 1, 0);
             sse(a, P66, PMULLW, 0, 3);
             sse(a, P66, PMULLW, 1, 2);
             sse(a, P66, PADDW, 0, 1);
-            sse_rip(a, P66, PADDW, 0, kc->k127);
-            sse_rip(a, P66, PMULHUW, 0, kc->k8081);
-            sse_i(a, P66, PSHIFTW, SH_SRL, 0, 7);
+            sse_rip(a, P66, PADDW, 0, kc->k128);
+            sse_i(a, P66, PSHIFTW, SH_SRL, 0, 8);
             sse_rip(a, P66, PAND, 0, kc->rgb);
             sse_rip(a, P66, PAND, 2, kc->alpha);
             sse(a, P66, POR, 2, 0);
@@ -1702,8 +1691,6 @@ compile(as *a, const span_key *k)
         rm(a, 0x01, RAX, PE, NO_INDEX, PEF(x_shadow), false, false);
     }
     for (unsigned i = 0; i < count; i++) {
-        if (params[i] == P_NONE && !single)
-            continue;
         LD(RAX, CTX, CTXF(deltas[0]) + 4 * (int32_t) i);
         rm(a, 0x01, RAX, CTX, NO_INDEX, CTXF(values[0]) + 4 * (int32_t) i, false, false);
     }
@@ -1774,8 +1761,6 @@ compile(as *a, const span_key *k)
         rr(a, 0x85, RCX, RCX, false);
         uint8_t *no_tail = jcc(a, CC_E);
         for (unsigned i = 0; i < count; i++) {
-            if (params[i] == P_NONE && !single)
-                continue;
             LD(RAX, CTX, CTXF(deltas[0]) + 4 * (int32_t) i);
             rr(a, 0x0faf, RAX, RCX, false);
             rm(a, 0x01, RAX, CTX, NO_INDEX, CTXF(values[0]) + 4 * (int32_t) i, false, false);
@@ -1804,8 +1789,6 @@ compile(as *a, const span_key *k)
     if (preclip_ff)
         land(preclip_ff, a->p);
     for (unsigned i = 0; i < count; i++) {
-        if (params[i] == P_NONE && !single)
-            continue;
         LD(RAX, CTX, CTXF(deltas[0]) + 4 * (int32_t) i);
         rr(a, 0x0faf, RAX, COUNT, false);
         rm(a, 0x01, RAX, CTX, NO_INDEX, CTXF(values[0]) + 4 * (int32_t) i, false, false);
@@ -1833,7 +1816,7 @@ compile(as *a, const span_key *k)
         land(none_written, a->p);
     }
 
-    if (single) {
+    {
         rm(a, 0x8b, RCX, CTX, NO_INDEX, CTXF(site), true, false);
         rm(a, 0x8b, RCX, RCX, NO_INDEX, (int32_t) offsetof(verite_draw_site, dest), true, false);
         rr(a, 0x85, RCX, RCX, true);
@@ -1843,6 +1826,8 @@ compile(as *a, const span_key *k)
             ST(RAX, RCX, 4 * (int32_t) i);
         }
         land(no_dest, a->p);
+    }
+    if (single) {
         LD(RAX, CTX, CTXF(cnt));
         alu_ri(a, 5, RAX, 1);
         ST(RAX, PE, PEF(cnt));
@@ -2001,7 +1986,7 @@ state_span(verite_core *c, uint8_t op)
     return key_supported(&key) ? lookup(c, &key) : NULL;
 }
 
-/* From pixel_draw_param(): the caller writes back a single draw's registers. */
+/* From pixel_draw_param(): the caller writes back the draw's registers. */
 bool
 pixel_jit_span(verite_core *c, uint8_t op, const uint32_t values[], const uint32_t deltas[], verite_memory mem)
 {

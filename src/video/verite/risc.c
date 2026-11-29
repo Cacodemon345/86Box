@@ -243,7 +243,7 @@ seed_op(verite_core *c, uint32_t x)
 {
     if (!x) {
         c->scale = c->seed_index = 0;
-        c->seed                  = UINT32_MAX;
+        c->seed                  = SEED_ZERO;
         return;
     }
     unsigned leading = clz32(x);

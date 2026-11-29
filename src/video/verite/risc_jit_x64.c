@@ -632,7 +632,7 @@ emit_seed_op(emitter *e, bool save_dx)
     dword(e, 0);
     core_imm(e, CORE_FIELD(scale), 0);
     core_imm(e, CORE_FIELD(seed_index), 0);
-    core_imm(e, CORE_FIELD(seed), UINT32_MAX);
+    core_imm(e, CORE_FIELD(seed), SEED_ZERO);
     emit_byte(e, 0xe9);
     uint8_t *done = e->pos;
     dword(e, 0);
@@ -908,8 +908,7 @@ draw_site(verite_core *c, uint32_t ir)
     d &= ~(n - 1);
     s2 &= ~(n - 1);
     s1 &= ~(n - 1);
-    bool single = !(op & 1);
-    if (s2 < 128 || s1 < 128 || (single && d >= 32 && d < 128))
+    if (s2 < 128 || s1 < 128 || (d >= 32 && d < 128))
         return NULL;
     verite_draw_site *s = &jit->sites[jit->sites_used++];
     *s = (verite_draw_site) {
@@ -917,7 +916,7 @@ draw_site(verite_core *c, uint32_t ir)
         .fn     = (void *) pixel_jit_site_miss,
         .values = &c->reg[s2],
         .deltas = &c->reg[s1],
-        .dest   = single && d >= 128 ? &c->reg[d] : NULL,
+        .dest   = d >= 128 ? &c->reg[d] : NULL,
     };
     return s;
 }

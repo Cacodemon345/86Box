@@ -227,6 +227,8 @@ decode(unsigned fmt, uint32_t raw, bool bgr, bool no_pad)
     color c;
     switch (fmt) {
         case 1:
+            if (bgr)
+                return (color) { { widen(raw, 3, no_pad), widen(raw >> 3, 3, no_pad), widen(raw >> 6, 2, no_pad), 255 } };
             c = (color) {
                 { widen(raw >> 5, 3, no_pad), widen(raw >> 2, 3, no_pad), widen(raw, 2, no_pad), 255 }
             };
@@ -284,6 +286,8 @@ encode(unsigned fmt, color c, unsigned dither, bool bgr)
     int32_t r = c.channel[bgr ? 2 : 0], g = c.channel[1], b = c.channel[bgr ? 0 : 2], a = c.channel[3];
     switch (fmt) {
         case 1:
+            if (bgr)
+                return (quantize(r, 2, dither) << 6) | (quantize(g, 3, dither) << 3) | quantize(b, 3, dither);
             return (quantize(r, 3, dither) << 5) | (quantize(g, 3, dither) << 2) | quantize(b, 2, dither);
         case 2:
             return quantize(r, 8, dither);
@@ -463,10 +467,23 @@ pixel_state(const pixel_engine *pe, uint8_t index)
     }
 }
 
+static inline int32_t
+scissor_min(uint32_t bounds)
+{
+    return (int16_t) (bounds >> 16);
+}
+
+static inline int32_t
+scissor_end(uint32_t bounds)
+{
+    return bounds & 0xffff;
+}
+
 static bool
 inside(const pixel_engine *pe, int32_t x, int32_t y)
 {
-    return x >= (int32_t) ((pe->scissor_x >> 16) & 0xfff) && x < (int32_t) (pe->scissor_x & 0xfff) && x < 2048 && y >= (int32_t) ((pe->scissor_y >> 16) & 0xfff) && y < (int32_t) (pe->scissor_y & 0xfff) && y < 2048;
+    return x >= scissor_min(pe->scissor_x) && x < scissor_end(pe->scissor_x)
+        && y >= scissor_min(pe->scissor_y) && y < scissor_end(pe->scissor_y);
 }
 
 /* Returns false for a transparent pattern pixel, advancing PatOffset either way. */
@@ -600,70 +617,40 @@ texel_with(const pixel_engine *pe, const tex_sampler *s, uint32_t row, uint32_t 
     return keyed_with(s, raw, s->bytes) ? key_color_with(s->chroma_black_yuv) : decode(s->fmt, raw, s->bgr, s->no_pad);
 }
 
-static color
-sample_bilinear_565(const uint32_t taps[4], const int32_t weights[4], bool no_pad)
+static inline int32_t
+lerp_q8(int32_t a, int32_t b, int32_t fraction)
 {
-    color sum = { { 0, 0, 0, 255 } };
-    if (!no_pad) {
-        /* Expand each padded texel before filtering to preserve its rounding. */
-        for (unsigned i = 0; i < 4; i++) {
-            sum.channel[0] += widen(taps[i] >> 11, 5, false) * weights[i];
-            sum.channel[1] += widen(taps[i] >> 5, 6, false) * weights[i];
-            sum.channel[2] += widen(taps[i], 5, false) * weights[i];
-        }
-        for (unsigned i = 0; i < 3; i++)
-            sum.channel[i] = (sum.channel[i] + 32768) >> 16;
-        return sum;
-    }
-
-    for (unsigned i = 0; i < 4; i++) {
-        sum.channel[0] += (taps[i] >> 11) * weights[i];
-        sum.channel[1] += ((taps[i] >> 5) & 63) * weights[i];
-        sum.channel[2] += (taps[i] & 31) * weights[i];
-    }
-    sum.channel[0] = (sum.channel[0] + 4096) >> 13;
-    sum.channel[1] = (sum.channel[1] + 8192) >> 14;
-    sum.channel[2] = (sum.channel[2] + 4096) >> 13;
-    return sum;
+    return (a * (256 - fraction) + b * fraction + 128) >> 8;
 }
 
 static inline color
 sample_with(const pixel_engine *pe, const tex_sampler *s, int32_t u, int32_t v, verite_memory mem)
 {
+    /* Clamped packed YUV selects the left texel at an exact U boundary. */
+    if (s->fmt == 13 && s->u_clamp && u > 0)
+        --u;
     int32_t  tx   = u >> 16, ty = v >> 16;
     uint32_t x0   = texture_coord(tx, pe->u_mask, s->u_clamp);
     uint32_t row0 = s->src_base + s->src_stride * texture_coord(ty, pe->v_mask, s->v_clamp);
+    color    a    = texel_with(pe, s, row0, x0, mem);
     if (!s->filter)
-        return texel_with(pe, s, row0, x0, mem);
+        return a;
 
-    /* Map each neighbor independently so a tap can wrap or clamp at an edge. */
-    uint32_t x1        = texture_coord(tx + 1, pe->u_mask, s->u_clamp);
-    uint32_t row1      = s->src_base + s->src_stride * texture_coord(ty + 1, pe->v_mask, s->v_clamp);
-    int32_t  fu        = (u >> 8) & 255, fv = (v >> 8) & 255;
-    int32_t  weights[] = { (256 - fu) * (256 - fv), fu * (256 - fv), (256 - fu) * fv, fu * fv };
-    if (s->fmt == 4 && !s->bgr && !s->chroma) {
-        uint32_t taps[] = { mem_read16(mem, row0 + 2 * x0), mem_read16(mem, row0 + 2 * x1),
-                            mem_read16(mem, row1 + 2 * x0), mem_read16(mem, row1 + 2 * x1) };
-        return sample_bilinear_565(taps, weights, s->no_pad);
+    /* Packed YUV retains the second luma tap of a clamped pair. */
+    uint32_t x1 = texture_coord(tx + 1, pe->u_mask, s->u_clamp);
+    if (s->fmt == 13 && s->u_clamp && !(x0 & 1) && tx >= (int32_t) pe->u_mask)
+        x1 = x0 + 1;
+    uint32_t row1 = s->src_base + s->src_stride * texture_coord(ty + 1, pe->v_mask, s->v_clamp);
+    int32_t  fu   = (u >> 8) & 255, fv = (v >> 8) & 255;
+    color    b    = texel_with(pe, s, row0, x1, mem);
+    color    c    = texel_with(pe, s, row1, x0, mem);
+    color    d    = texel_with(pe, s, row1, x1, mem);
+    for (unsigned k = 0; k < 4; k++) {
+        int32_t top    = lerp_q8(a.channel[k], b.channel[k], fu);
+        int32_t bottom = lerp_q8(c.channel[k], d.channel[k], fu);
+        a.channel[k]   = lerp_q8(top, bottom, fv);
     }
-    if (s->fmt == 2 && !s->chroma) {
-        int32_t intensity = mem_read8(mem, row0 + x0) * weights[0] + mem_read8(mem, row0 + x1) * weights[1]
-                          + mem_read8(mem, row1 + x0) * weights[2] + mem_read8(mem, row1 + x1) * weights[3];
-        intensity = (intensity + 32768) >> 16;
-        return (color) { { intensity, intensity, intensity, 255 } };
-    }
-
-    const uint32_t rows[] = { row0, row1 };
-    const uint32_t xs[]   = { x0, x1 };
-    color          sum    = { 0 };
-    for (unsigned tap = 0; tap < 4; tap++) {
-        color c = texel_with(pe, s, rows[tap >> 1], xs[tap & 1], mem);
-        for (unsigned k = 0; k < 4; k++)
-            sum.channel[k] += c.channel[k] * weights[tap];
-    }
-    for (unsigned k = 0; k < 4; k++)
-        sum.channel[k] = (sum.channel[k] + 32768) >> 16;
-    return sum;
+    return a;
 }
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -724,7 +711,7 @@ static color
 yuv_to_rgb_with(int32_t yuv_black, int32_t yuv_scale, color c)
 {
     int32_t cr = c.channel[0] - 128, cb = c.channel[2] - 128;
-    int32_t sy = yuv_scale * (c.channel[1] - yuv_black) + 128;
+    int32_t sy = yuv_scale * (c.channel[1] - yuv_black) + 127;
     /* Euclidean and truncating division agree after clamping negative channels. */
     return (color) {
         { clamp((sy + 407 * cr) / 255, 255),
@@ -904,6 +891,13 @@ pixel_spr(pixel_engine *pe, uint32_t index, uint32_t value, verite_memory mem)
     }
 }
 
+/* Packed parallel colours follow the byte order of the destination word. */
+static unsigned
+pixel_lane_shift(uint32_t addr, unsigned bytes)
+{
+    return 8 * (4 - bytes - (addr & 3 & ~(bytes - 1)));
+}
+
 static uint32_t
 pixel_mask(unsigned bytes)
 {
@@ -924,7 +918,7 @@ pixel_parallel(verite_core *c, int32_t x, int32_t y, int32_t sx, int32_t sy, ver
     if (!((pe->src_mode >> 4) & 7) || background) {
         /* A colour word packs one pixel for each position within the word. */
         uint32_t word  = background ? pe->bg : pe->fg;
-        unsigned shift = 8 * (4 - bytes - (addr & 3 & ~(bytes - 1)));
+        unsigned shift = pixel_lane_shift(addr, bytes);
         source         = (word >> shift) & mask;
     } else {
         unsigned n = fmt_bytes(src_fmt(pe));
@@ -935,10 +929,12 @@ pixel_parallel(verite_core *c, int32_t x, int32_t y, int32_t sx, int32_t sy, ver
         if (keyed(pe, source, n))
             return;
     }
-    unsigned code   = pe->dst_mode & 15;
-    uint32_t pmask  = pe->pmask & mask;
-    uint32_t old    = rop_reads(code) || pmask != mask ? read_pixel(mem, addr, bytes) : 0;
-    uint32_t result = (rop(code, source, old) & pmask) | (old & ~pmask);
+    unsigned code          = pe->dst_mode & 15;
+    uint32_t pmask         = pe->pmask & mask;
+    bool     read_disabled = !!(pe->dst_mode & DST_READ_DISABLE);
+    uint32_t old           = pmask != mask || (!read_disabled && rop_reads(code)) ? read_pixel(mem, addr, bytes) : 0;
+    uint32_t operand       = read_disabled ? (pe->dst_color >> pixel_lane_shift(addr, bytes)) & mask : old;
+    uint32_t result        = (rop(code, source, operand) & pmask) | (old & ~pmask);
     write_pixel(mem, addr, bytes, result & mask);
     verite_dirty_vram_page(c, (addr & mem.mask) >> 12);
     pe->pick_hit = c->drew = true;
@@ -975,11 +971,9 @@ pixel_parallel_copy(verite_core *c, unsigned n, uint32_t step, verite_memory mem
     uint32_t final_x_shadow = (uint32_t) pe->x_shadow + step * n;
     uint32_t final_u        = (uint32_t) pe->u + step * n;
     int32_t  y              = pe->y >> 16;
-    bool     row_inside     = y >= (int32_t) ((pe->scissor_y >> 16) & 0xfff) && y < (int32_t) (pe->scissor_y & 0xfff) && y < 2048;
-    int32_t  x_min          = (int32_t) ((pe->scissor_x >> 16) & 0xfff);
-    int32_t  x_end          = (int32_t) (pe->scissor_x & 0xfff);
-    if (x_end > 2048)
-        x_end = 2048;
+    bool     row_inside     = y >= scissor_min(pe->scissor_y) && y < scissor_end(pe->scissor_y);
+    int32_t  x_min          = scissor_min(pe->scissor_x);
+    int32_t  x_end          = scissor_end(pe->scissor_x);
     if (n == 0 || !row_inside || x_min >= x_end) {
         pe->x_shadow = (int32_t) final_x_shadow;
         pe->u        = (int32_t) final_u;
@@ -1006,7 +1000,7 @@ pixel_parallel_copy(verite_core *c, unsigned n, uint32_t step, verite_memory mem
             uint32_t addr = line + (uint32_t) x * bytes;
             uint32_t source;
             if (filled)
-                source = pe->fg >> (8 * (4 - bytes - (addr & 3 & ~(bytes - 1))));
+                source = pe->fg >> pixel_lane_shift(addr, bytes);
             else
                 source = read_pixel(mem, row + (((int32_t) u >> 16) & pe->u_mask) * n_src, n_src);
             write_pixel(mem, addr, bytes, source & mask);
@@ -1054,7 +1048,7 @@ pixel_parallel_copy(verite_core *c, unsigned n, uint32_t step, verite_memory mem
         unsigned rem  = count;
         if ((mem.mask & 3) == 3) {
             while (rem && (addr & 3 & ~(bytes - 1))) {
-                uint32_t source = pe->fg >> (8 * (4 - bytes - (addr & 3 & ~(bytes - 1))));
+                uint32_t source = pe->fg >> pixel_lane_shift(addr, bytes);
                 write_pixel(mem, addr, bytes, source & mask);
                 addr += bytes;
                 rem--;
@@ -1085,7 +1079,7 @@ pixel_parallel_copy(verite_core *c, unsigned n, uint32_t step, verite_memory mem
             }
         }
         while (rem--) {
-            uint32_t source = pe->fg >> (8 * (4 - bytes - (addr & 3 & ~(bytes - 1))));
+            uint32_t source = pe->fg >> pixel_lane_shift(addr, bytes);
             write_pixel(mem, addr, bytes, source & mask);
             addr += bytes;
         }
@@ -1268,7 +1262,7 @@ depth_pass(unsigned mode, uint32_t z, verite_memory mem, uint32_t addr)
 typedef struct {
     int32_t     x_min, y_min;
     uint32_t    x_len, y_len;
-    uint32_t    dst_base, z_base, dst_stride, z_stride, mask, pmask, dst_mode, src_mode;
+    uint32_t    dst_base, z_base, dst_stride, z_stride, mask, pmask, dst_mode, src_mode, dst_operand;
     unsigned    format, bytes, rop_code, texture_func, depth_mode;
     int32_t     alpha_thres, yuv_black, yuv_scale;
     color       fog_color, dst_color;
@@ -1279,14 +1273,10 @@ typedef struct {
 static void
 pixel_span_init(pixel_span *span, const pixel_engine *pe, bool perspective)
 {
-    int32_t x_min = (int32_t) ((pe->scissor_x >> 16) & 0xfff);
-    int32_t x_end = (int32_t) (pe->scissor_x & 0xfff);
-    int32_t y_min = (int32_t) ((pe->scissor_y >> 16) & 0xfff);
-    int32_t y_end = (int32_t) (pe->scissor_y & 0xfff);
-    if (x_end > 2048)
-        x_end = 2048;
-    if (y_end > 2048)
-        y_end = 2048;
+    int32_t x_min = scissor_min(pe->scissor_x);
+    int32_t x_end = scissor_end(pe->scissor_x);
+    int32_t y_min = scissor_min(pe->scissor_y);
+    int32_t y_end = scissor_end(pe->scissor_y);
 
     uint32_t dst_mode      = pe->dst_mode;
     uint32_t src_mode      = pe->src_mode;
@@ -1320,7 +1310,10 @@ pixel_span_init(pixel_span *span, const pixel_engine *pe, bool perspective)
     span->read_disabled = read_disabled;
     span->pat_enabled   = !!(pe->pat_mode & 0x10000);
     span->copy          = rop_code == 12 && pmask == mask;
-    span->read_dst      = !read_disabled && (blend || rop_reads(rop_code) || pmask != mask);
+    span->read_dst      = pmask != mask || (!read_disabled && (blend || rop_reads(rop_code)));
+    span->dst_operand   = !blend && read_disabled && rop_reads(rop_code)
+                             ? encode(span->format, argb(pe->dst_color), 0, span->bgr)
+                             : 0;
 
     if (depth_mode || (dst_mode & DST_ZBUF_WRITE)) {
         span->z_base   = pe->z_base;
@@ -1408,11 +1401,11 @@ pixel_full(verite_core *core, int32_t x, int32_t y, const pixel_span *span, veri
         if (func == 2) {
             c = argb(background ? pe->bg : pe->fg);
             for (unsigned k = 0; k < 3; k++)
-                c.channel[k] = div255(c.channel[k] * (255 - t.channel[3]) + t.channel[k] * t.channel[3] + 127);
+                c.channel[k] = lerp_q8(c.channel[k], t.channel[k], t.channel[3]);
         } else if (func == 3) {
             c = argb(background ? pe->bg : pe->fg);
             for (unsigned k = 0; k < 4; k++)
-                c.channel[k] = div255(c.channel[k] * t.channel[k] + 127);
+                c.channel[k] = (c.channel[k] * t.channel[k] + 128) >> 8;
         } else
             c = t;
     } else {
@@ -1423,7 +1416,7 @@ pixel_full(verite_core *core, int32_t x, int32_t y, const pixel_span *span, veri
     if (dst_mode & DST_FOG) {
         int32_t f = sat(pe->f);
         for (unsigned k = 0; k < 3; k++)
-            c.channel[k] = f * (c.channel[k] - span->fog_color.channel[k]) / 255 + span->fog_color.channel[k];
+            c.channel[k] = lerp_q8(span->fog_color.channel[k], c.channel[k], f);
     }
     uint32_t addr = span->dst_base + span->dst_stride * (uint32_t) y + (uint32_t) x * span->bytes;
     uint32_t old  = span->read_dst ? read_pixel(mem, addr, span->bytes) : 0;
@@ -1440,7 +1433,8 @@ pixel_full(verite_core *core, int32_t x, int32_t y, const pixel_span *span, veri
         dither      = dither_matrix[dy][dx];
     }
     uint32_t encoded = encode(span->format, c, dither, span->bgr);
-    uint32_t out     = span->copy ? encoded : (rop(span->rop_code, encoded, old) & span->pmask) | (old & ~span->pmask);
+    uint32_t operand = span->read_disabled ? span->dst_operand : old;
+    uint32_t out     = span->copy ? encoded : (rop(span->rop_code, encoded, operand) & span->pmask) | (old & ~span->pmask);
     write_pixel(mem, addr, span->bytes, out & span->mask);
     verite_dirty_vram_page(core, (addr & mem.mask) >> 12);
     if (dst_mode & DST_ZBUF_WRITE) {
@@ -1569,13 +1563,16 @@ pixel_draw_param(verite_core *c, uint8_t op, uint8_t d, uint8_t s2, uint8_t s1, 
     int cnt = (int16_t) pe->cnt;
     if (cnt <= 0)
         return;
+    bool     repeated = !!(op & 1);
+    int      n        = repeated ? cnt : 1;
+    uint32_t result[10];
+    /* Snapshot the writeback before the draw iterates the parameter values. */
+    for (unsigned k = 0; k < count; k++)
+        result[k] = values[k] + (uint32_t) n * deltas[k];
+
     /* A native span for this render state does the whole draw. */
-    if (pixel_jit_span(c, op, values, deltas, mem)) {
-        if (!(op & 1))
-            for (unsigned k = 0; k < count; k++)
-                risc_dst(c, d + k, values[k] + deltas[k]);
-        return;
-    }
+    if (pixel_jit_span(c, op, values, deltas, mem))
+        goto writeback;
 
     bool     shadow = p1.shadow;
     int      q_index = -1;
@@ -1595,10 +1592,8 @@ pixel_draw_param(verite_core *c, uint8_t op, uint8_t d, uint8_t s2, uint8_t s1, 
     uint32_t step     = pe->x_dir ? 0U - 0x10000 : 0x10000;
     if (op == 0xf3 && params[0] == P_Q && params[1] == P_U && params[2] == P_Z && params[3] == P_V) {
         pixel_draw_perspective_span(c, &span, values, deltas, cnt, step, mem);
-        return;
+        goto writeback;
     }
-    bool     repeated = !!(op & 1);
-    int      n        = repeated ? cnt : 1;
     for (int i = 0; i < n; i++) {
         for (unsigned k = 0; k < active_count; k++) {
             unsigned param = active[k];
@@ -1616,7 +1611,7 @@ pixel_draw_param(verite_core *c, uint8_t op, uint8_t d, uint8_t s2, uint8_t s1, 
                 values[k] += deltas[k];
     }
     pe->cnt = repeated ? 0 : cnt - 1;
-    if (!repeated)
-        for (unsigned k = 0; k < count; k++)
-            risc_dst(c, d + k, values[k] + deltas[k]);
+writeback:
+    for (unsigned k = 0; k < count; k++)
+        risc_dst(c, d + k, result[k]);
 }
