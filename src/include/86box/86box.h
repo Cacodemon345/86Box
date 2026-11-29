@@ -177,6 +177,7 @@ extern int      inhibit_multimedia_keys;    /* (G) Inhibit multimedia keys on Wi
 extern int      window_remember;
 extern int      vid_resize;                 /* (C) allow resizing */
 extern int      invert_display;             /* (C) invert the display */
+extern int      disable_doubling;           /* (C) disable pixel and line doubling */
 extern int      suppress_overscan;          /* (C) suppress overscans */
 extern int      lang_id;                    /* (G) language id */
 extern int      scale;                      /* (C) screen scale factor */
@@ -210,7 +211,6 @@ extern int      mcamem_type[];              /* (C) enable MCA mem cards */
 extern int      isamem_type[];              /* (C) enable ISA mem cards */
 extern int      isarom_type[];              /* (C) enable ISA ROM cards */
 extern int      isartc_type;                /* (C) enable ISA RTC card */
-extern int      sound_is_float;             /* (C) sound uses FP values */
 extern char     sound_input_dev_name[512];  /* (C) name of sound input device */
 extern int      sound_input_enabled;        /* (C) enable sound input */
 extern int      sound_sample_rate;          /* (C) sound output sample rate */
