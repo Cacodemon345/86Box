@@ -1183,7 +1183,12 @@ line_execute(savage_t *dev)
     s3_savage_engine_log("Savage4 BCI: line %d,%d len=%d ym=%d xp=%d yp=%d k=%d/%d e=%d\n",
                          x, y, len, ymajor, xp, yp, k_diag, k_axial, err);
 
-    err -= k_axial;
+    /* Plain Bresenham: the high word of the step dword is the axial
+       increment (2 * minor delta), the low word the diagonal increment
+       (2 * minor - 2 * major), and the error term starts at
+       2 * minor - major. A pixel steps along the minor axis as well when
+       the error is not negative. That is what the S3 Windows 9x driver
+       sends (gamma curves in its S3 Gamma tab, polylines). */
     for (int n = 0; n < len; n++) {
         if (x >= 0 && y >= 0)
             draw_px(dev, x, y, e->fg);
@@ -1196,9 +1201,9 @@ line_execute(savage_t *dev)
                 x += xp ? 1 : -1;
             else
                 y += yp ? 1 : -1;
-            err += k_axial;
+            err += k_diag;
         } else
-            err += k_axial - k_diag;
+            err += k_axial;
     }
     e->state = BCI_IDLE;
 }
@@ -1554,13 +1559,21 @@ s3_savage_engine_busy(savage_t *dev)
 }
 
 static void s3_savage_apply_flip(savage_t *dev);
+static void s3_savage_engine_apply_pending(savage_t *dev);
 
 void
 s3_savage_engine_vblank(savage_t *dev)
 {
+    s3_savage_engine_apply_pending(dev);
+}
+
+/* Apply the pending flip and run the queued commands up to the next one. */
+static void
+s3_savage_engine_apply_pending(savage_t *dev)
+{
     savage_engine_t *e = &dev->eng;
 
-    if (!dev->streams.flip_pending)
+    if (!dev->streams.flip_pending || e->draining)
         return;
     s3_savage_apply_flip(dev);
 
@@ -1575,11 +1588,21 @@ s3_savage_engine_vblank(savage_t *dev)
     s3_savage_update_shadow(dev);
 }
 
+/* Complete every pending and queued page flip now, running the commands
+   queued behind them. */
+static void
+s3_savage_engine_flush_flips(savage_t *dev)
+{
+    int n = 0;
+
+    while (dev->streams.flip_pending && (n++ < 64))
+        s3_savage_engine_apply_pending(dev);
+}
+
 static void
 s3_savage_bci_execute(savage_t *dev, uint32_t val)
 {
     savage_engine_t *e = &dev->eng;
-
 
     switch (e->state) {
         case BCI_IDLE:
@@ -1654,9 +1677,13 @@ s3_savage_engine_sync(savage_t *dev)
 static void
 s3_savage_apply_flip(savage_t *dev)
 {
+    /* The flip loads the primary stream address registers themselves, so
+       reading them back gives the address on display. */
     dev->streams.flip_pending = 0;
     dev->streams.pri_fb0      = dev->streams.flip_addr;
     dev->streams.pri_fb1      = dev->streams.flip_addr;
+    dev->streams.regs[(0x81c0 - 0x8180) >> 2] = dev->streams.flip_addr;
+    dev->streams.regs[(0x81c4 - 0x8180) >> 2] = dev->streams.flip_addr;
     dev->svga.fullchange      = changeframecount;
     svga_recalctimings(&dev->svga);
 }
@@ -1741,7 +1768,10 @@ s3_savage_aperture_update(savage_t *dev)
         a->pitch_shift = 0;
         while ((1u << a->pitch_shift) < pitch)
             a->pitch_shift++;
-        a->base = (reg & 0x1fff) << 13;
+        /* Bits 19:0: surface offset in 32-byte units. The S3 Windows 9x
+           driver points surface 2 at each DirectDraw back buffer in turn
+           before locking it (A0A05500h for a 640x480x16 buffer at AA000h). */
+        a->base = (reg & 0xfffff) << 5;
         /* A surface without a width is as wide as the aperture pitch. */
         a->tpr = width ? width : (pitch >> 7);
     }
@@ -1794,12 +1824,23 @@ s3_savage_streams_write(savage_t *dev, uint32_t addr, uint32_t val)
         s->regs[0x20 + ((addr - 0x8300) >> 2)] = val;
         return;
     }
+    /* The hardware loads the primary stream addresses when it executes a
+       BCI page flip; here a flip waits for vertical blank and holds back
+       the commands after it. A direct write comes later in the guest's
+       order than every flip already submitted, so those flips are
+       completed first, or they land afterwards and put the old address
+       back (S3's Windows 9x driver writes the desktop address while a
+       full-screen program's last flips are still queued, leaving its
+       final frame on the screen). This comes before the check below: the
+       desktop address can equal the register while flips are pending. */
+    if ((addr == 0x81c0) || (addr == 0x81c4))
+        s3_savage_engine_flush_flips(dev);
+
     old                           = s->regs[(addr - 0x8180) >> 2];
     s->regs[(addr - 0x8180) >> 2] = val;
     /* Drivers rewrite these registers often (the frame buffer address on
-       every flip, the whole set on every overlay update). A BCI flip sets
-       the primary addresses without going through the registers. */
-    if ((old == val) && !((addr == 0x81c0) && (s->pri_fb0 != val)) && !((addr == 0x81c4) && (s->pri_fb1 != val)))
+       every flip, the whole set on every overlay update). */
+    if (old == val)
         return;
 
     switch (addr) {
