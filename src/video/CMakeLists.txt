@@ -56,6 +56,7 @@ add_library(vid OBJECT
 
     # DDC / monitor identification stuff
     vid_ddc.c
+    vid_tuner_fm1236.c
     vid_ddc_edid_custom.c
 
     # CARDS start here

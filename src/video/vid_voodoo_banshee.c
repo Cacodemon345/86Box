@@ -38,6 +38,7 @@
 #include <86box/thread.h>
 #include <86box/video.h>
 #include <86box/i2c.h>
+#include <86box/vid_tuner_fm1236.h>
 #include <86box/vid_ddc.h>
 #include <86box/vid_xga.h>
 #include <86box/vid_svga.h>
@@ -161,6 +162,7 @@ typedef struct banshee_t {
     bool chroma_key_enabled;
 
     void *i2c, *i2c_ddc, *ddc;
+    void *tuner; /* TV tuner on the I2C bus, if fitted */
 } banshee_t;
 
 enum {
@@ -3641,9 +3643,17 @@ v3_3000_agp_init(const device_t *info)
 static void *
 v3_3500_agp_bios_init(const device_t *info)
 {
-    return banshee_init_common(info, device_get_bios_file(info, device_get_config_bios("bios"), 0),
-                               0, (int) device_get_bios_local(info, device_get_config_bios("bios")),
-                               VOODOO_3, 1, 1);
+    const char *bios    = device_get_config_bios("bios");
+    banshee_t  *banshee = banshee_init_common(info, device_get_bios_file(info, bios, 0),
+                                              0, (int) device_get_bios_local(info, bios),
+                                              VOODOO_3, 1, 1);
+
+    /* The 3500 TV (NTSC) carries a Philips FM1236 tuner module on the
+       I2C bus, with its address select pin at 0 V: 8-bit address C0/C1. */
+    if (!strcmp(bios, "voodoo3_3500_agp_ntsc"))
+        banshee->tuner = fm1236_init(i2c_gpio_get_bus(banshee->i2c), FM1236_I2C_ADDR_C0);
+
+    return banshee;
 }
 
 static void *
@@ -3699,6 +3709,8 @@ banshee_close(void *priv)
     voodoo_card_close(banshee->voodoo);
     svga_close(&banshee->svga);
     ddc_close(banshee->ddc);
+    if (banshee->tuner)
+        fm1236_close(banshee->tuner);
     i2c_gpio_close(banshee->i2c_ddc);
     i2c_gpio_close(banshee->i2c);
 
