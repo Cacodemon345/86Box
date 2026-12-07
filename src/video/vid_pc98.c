@@ -485,14 +485,16 @@ done:
     return ok;
 }
 
+/* VRAM sits on a 16-bit bus: a byte or an aligned word is one transfer, and
+ * pc98_vram_begin() charges the _b cost once per transfer. */
 static const video_timings_t pc98_timings = {
     .type    = VIDEO_ISA,
     .write_b = 4,
-    .write_w = 8,
-    .write_l = 16,
+    .write_w = 4,
+    .write_l = 8,
     .read_b  = 4,
-    .read_w  = 8,
-    .read_l  = 16
+    .read_w  = 4,
+    .read_l  = 8
 };
 
 static uint32_t
@@ -956,9 +958,13 @@ pc98_vram_begin(pc98_86box_t *d, unsigned index, int write)
     pc98_gdc_sync(d);
     d->vram_write_read = 0;
     /* This host interface applies only to the stock VX 8/10 MHz 286.
-     * Upgraded CPUs and later boards keep the pre-existing access path. */
-    if (d->model != PC98_MODEL_VX || !cpu_pc98_vx_bus_active() || !TIMER_USEC)
+     * Upgraded CPUs and later boards still pay a plain 16-bit bus cycle per
+     * transfer, as other ISA video does: free VRAM lets fast CPUs finish
+     * screen work within a frame, which games timed for 8-16 MHz miss. */
+    if (d->model != PC98_MODEL_VX || !cpu_pc98_vx_bus_active() || !TIMER_USEC) {
+        cycles -= write ? video_timing_write_b : video_timing_read_b;
         return;
+    }
     if (index) {
         while (d->vram_page_deadline > tsc) {
             uint64_t remaining = d->vram_page_deadline - tsc;
