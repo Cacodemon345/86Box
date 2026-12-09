@@ -299,7 +299,7 @@ test_cpu_upgrades(void)
     CHECK(cfg->type == CONFIG_ADVANCED);
     if (cfg->type == CONFIG_ADVANCED) {
         CHECK(cfg->description && !strcmp(cfg->description, "Compatibility"));
-        CHECK(cfg[1].type == CONFIG_BINARY && !strcmp(cfg[1].name, "continuous_vrtc") && cfg[1].default_int == 1);
+        CHECK(cfg[1].type == CONFIG_BINARY && !strcmp(cfg[1].name, "continuous_vrtc") && cfg[1].default_int == 0);
         CHECK(cfg[2].type == CONFIG_BINARY && !strcmp(cfg[2].name, "skip_timer_checks") && cfg[2].default_int == 0);
         CHECK(cfg[4].type == CONFIG_ADVANCED && !cfg[4].description);
     }

@@ -1397,7 +1397,12 @@ pc98_begin_vsync(pc98_86box_t *d)
     d->in_vsync  = 1;
     d->in_vblank = 1;
     pc98_set_retrace(d, 0);
-    /* In one-shot mode, CRTV fires once after power-on and once per reset write at 64h. */
+    /* CRTV fires once after power-on and once per reset write at 64h, as on
+     * real hardware. Games such as Chitty Chitty Train run their frame logic
+     * inside the IRQ 2 handler with interrupts enabled and only write 64h
+     * when it finishes; raising IRQ 2 on every retrace re-enters the handler
+     * until the stack overruns. Continuous mode is an opt-in compatibility
+     * workaround only. */
     if (d->vrtc_armed || d->continuous_vrtc) {
         d->vrtc_armed = 0;
         picint(1u << 2);
