@@ -75,17 +75,18 @@ startup), `frames` (frames rendered) and `held`.
 
 | Request | Effect |
 |---|---|
-| `status` | Protocol and emulator version, `ms`, `frames`, `held`, `paused` (UI pause), `ff` (fast forward), last frame size `w`/`h`, `bios_mode` (BIOS data area 0x449), `quantum_ms`. |
-| `hold` | Stop running the CPU between requests. |
-| `release` | Resume normal real-time execution. |
-| `ff [on\|off]` | Fast forward on or off, as the UI's (no pacing to real time when the machine runs); with no argument, what it is. Reply has `ff`. |
-| `step <ms>` | Run exactly `ms` of emulated time, then reply. If held, runs without real-time pacing (as fast as the host allows), then holds again. |
+| `status` | Protocol and emulator version, `ms`, `frames`, `held`, `paused` (UI pause), `ff` (fast forward), last frame size `w`/`h`, `bios_mode` (BIOS data area 0x449; -1 on PC-98 machines), `quantum_ms`, `reasons_back` (as for `release`, the last time the hold ended). |
+| `hold` | Stop running the CPU between requests. While held, automation has the controls: the UI's Pause and Fast forward are locked, and pauses by the user, an inactive window, a dialog, a warning or a VNC renderer without a client are ignored until `release`. A guest that enters ACPI sleep, a fatal error or a debugger stop still pause it. |
+| `release` | Stop holding and hand the controls back. Reply has `reasons_back`: the pauses that were ignored while held and are in effect now (`user`, `focus`, `dialog`, `message`, `remote`). Disconnecting doesn't release: a held machine stays held, and the UI's controls stay locked, until a client sends `release`. A command still running when the client disconnects is aborted. |
+| `wake` | Wake a guest that is paused in an ACPI sleeping state, as the UI's Resume does. |
+| `ff [on\|off]` | Fast forward on or off, the same setting as the UI's (no pacing to real time when the machine runs); with no argument, what it is. Reply has `ff`. |
+| `step <ms> [paced]` | Run exactly `ms` of emulated time, then reply. If held, runs without real-time pacing (as fast as the host allows), then holds again; with `paced`, it follows `ff` instead, for example to record sound in real time. |
 | `wait text <timeout_ms> <text>` | Run until `<text>` (rest of line, matched against raw screen bytes) appears in a single row of the text screen, or until the timeout. Reply has `matched`. |
 | `wait mem <timeout_ms> <addr> <hex>` | Run until physical memory at `addr` equals the hex bytes, or until the timeout. |
 | `wait sound <timeout_ms> <dBFS>` | Run until any sound stream reaches the level (peak, dBFS), or until the timeout. Adds `stream` and `onset_ms`, the emulated time of the first sample at the level (sound arrives in blocks of about 20 ms, so the run stops up to a block later). |
 | `wait silence <timeout_ms> <dBFS> <for_ms> [quiet_since_ms]` | Run until every stream has stayed below the level for `for_ms`, counting from `quiet_since_ms` (default now), or until the timeout. Adds `quiet_since_ms`, the time of the last sample at the level, also on a timeout, so a client can go on waiting from there. |
 | `wait serial <timeout_ms> <port> <from> <text>` | Run until `<text>` (rest of line, raw bytes) is in what the guest has sent on COM`<port>` from position `<from>` on, or until the timeout. Adds `next`, and with a match `at`, the position where it starts. See [Serial ports](#serial-ports). |
-| `key down\|up <scancode>...` | Press or release keys. Scancodes are set-1 make codes; add `0x100` for E0-prefixed keys (e.g. `0x148` = Up). Events are delivered 2 ms of emulated time apart (a burst would overflow the keyboard FIFO); the reply comes after the last event plus its 2 ms, so a request consumes 2 ms per key. |
+| `key down\|up <scancode>...` | Press or release keys. Scancodes are set-1 make codes; add `0x100` for E0-prefixed keys (e.g. `0x148` = Up). Events are delivered 2 ms of emulated time apart (a burst would overflow the keyboard FIFO); the reply comes after the last event plus its 2 ms, so a request consumes 2 ms per key. Delivered whether or not the window has captured the keyboard. On PC-98 machines the scancodes are the positions of a Japanese 106-key keyboard, which the PC-98 keyboard translates key for key: `0x28` is `:`, `0x1A` is `@`, `0x7D` is `¥`, `0x73` is RO (`_`), `0x79`/`0x7B` are XFER/NFER and `0x70` is KANA. |
 | `mouse <dx> <dy> <buttons>` | Relative motion; buttons bitmask 1=left, 2=right, 4=middle. |
 | `tablet <x> <y> <buttons>` / `tablet out` | For the configured tablet, touch screen or light pen: the pen at pixel `x`,`y` of the last frame (the coordinates of `screenshot`), with the buttons pressed (1 = tip or touch); `out` lifts it out of range. With a mouse configured too, `mouse` and `tablet` each switch input to their own device, so both can be used. Fails if no tablet is configured. |
 | `screenshot <path>` | Write the most recent frame of monitor 0 as a PNG file. Reply has `w`, `h`. |
@@ -100,7 +101,7 @@ startup), `frames` (frames rendered) and `held`.
 | `serial write <port> <hex>` | Queue bytes for the guest to receive on COM`<port>` (up to 65536 waiting). Reply has `queued` and `pending`; fails with `input queue full`, queueing nothing, if they don't fit. |
 | `serial lines <port> <cts> <dsr> <dcd> <ri>` | Set the modem status lines the guest sees, each 0 or 1 (CTS, DSR and DCD start on). Reply has the lines, as for `serial read`. |
 | `info` | Version, machine, CPU and clock, RAM, video and sound cards, mounted hard disk/floppy/CD images, `hard_resets`/`soft_resets` (every CPU reset, including a guest triple fault) and `last_reset_ms`, `speed_percent` (100 = real time), and `serial`: each enabled COM port's `port` and `device` (the backend's internal name, or `none`), the line settings the guest has programmed when a backend is attached (`baud`, `data_bits`, `parity`, `stop_bits`), and for an `automation` port `pos`, `oldest` (the first position still kept), `last_ms`, `pending` and the lines. In a build with the GDB stub, `gdbstub_port`. |
-| `text` | Text-mode screen via the BIOS data area: `mode`, `cols`, `rows`, `cursor` [row, col], and `chars`/`attrs` as one hex string per row (CP437). Fails in graphics modes. |
+| `text` | Text-mode screen via the BIOS data area: `mode` (the BIOS's mode number, 0x449), `cols`, `rows`, `cursor` [row, col], and `chars`/`attrs` as one hex string per row (CP437). Fails in graphics modes. With a VGA or SVGA card, whether the screen is text, and where it is in memory, come from the card's registers (graphics controller register 06h, attribute controller register 10h), so VESA and other SVGA text modes such as 132x25 or 80x60 are read whatever their mode number, and a mode 0-3 that a program has switched to graphics through the registers is not; mode 7 is read at B0000h as before, as it may be a monochrome card beside the VGA. With other cards, only modes 0-3 and 7 are text. On PC-98 machines, the text plane from the text GDC's display areas instead (always present, under any graphics): `mode` is -1, `charset` is `shift_jis`, and a full-width character gives its Shift JIS lead byte in its left cell and its trail byte in the right one; half-width kanji and gaiji read as `?`. `cursor` is [-1, -1] when the cursor is off the screen. `wait text` matches the same bytes. |
 | `memr <addr> <len> [<view>] [<width>]` | Read up to 65536 bytes of memory, anywhere in the 4 GB address space; `data` is hex. See [Memory views](#memory-views) for `view` and `width`. |
 | `memw <addr> <hex> [<view>] [<width>]` | Write bytes to memory. |
 | `ior <port> <width> [<count>]` | Read `count` (default 1) values of `width` bytes (1, 2 or 4) from `port` upward, as `IN` would; `values` is an array of numbers. |
@@ -109,13 +110,17 @@ startup), `frames` (frames rendered) and `held`.
 | `pciw <bus> <dev> <func> <reg> <hex> [<width>]` | Write configuration space the same way. Reply has `present`. |
 | `regs` | General registers, `eip`, `eflags`, segment selectors, `cs_base`, `cr0`. From the 286: each segment's descriptor cache (`ds_base`, `ds_limit`, `ds_ar` and so on, `ar` being descriptor bytes 5 and 6: the access byte, then G, D/B, AVL and limit 19:16), `gdtr_base`/`gdtr_limit`, `idtr_base`/`idtr_limit`, `ldtr` and `tr` with their base, limit and `ar`, and `cpl`. From the 386: `cr2` (the last page-fault address), `cr3` (the page directory base), `dr0`–`dr3`, `dr6`, `dr7` and `smm`. `cr4` and `tsc` on CPUs that have them. No x86 CPU has a CR1 (`MOV` to or from it is an invalid opcode, see `src/cpu/x86_ops_mov_ctrl.h`), so there is none. |
 | `fpu` | The x87: `fcw`, `fsw` (with TOP), `ftw` (the full tag word, two bits per register), `top`, and `st0`–`st7` as 20 hex digits each (sign and exponent, then the significand), as FSAVE would store them. With MMX, `mm0`–`mm7` as 16 hex digits. Fails without an FPU. |
-| `fdd load <drive> <path>` / `fdd eject <drive>` | Change floppy media (drive 0 = A:). |
-| `cd load <drive> <path>` / `cd eject <drive>` | Change CD-ROM media. |
+| `fdd load <drive> <path>` / `fdd eject <drive>` | Change floppy media (drive 0 = A:). A folder or an archive is mounted as a FAT12 disk of the drive's type, built in memory; `wp://` before the path write-protects it. What doesn't fit is left out, and the reply's `left_out` lists why: `space` (out of space, or a file of 4 GB or more), `root` (the root directory is full), `read` (files or folders could not be read; files that fail partway through are kept, reading as zeros past the failure). |
+| `cd load <drive> <path>` / `cd eject <drive>` | Change CD-ROM media. A folder or an archive is mounted as a virtual ISO. |
+| `rdisk load <drive> <path>` / `rdisk eject <drive>` | Change removable disk media. A folder or an archive is mounted as a FAT12, FAT16 or FAT32 disk, on the drive's default medium or the smallest one it fits; `wp://` before the path write-protects it. If no medium holds everything, the largest one gets what fits, and the reply has `left_out` as for `fdd load`. |
+| `mo load <drive> <path>` / `mo eject <drive>` | Change magneto-optical media. A folder or an archive is mounted as a FAT disk without a partition table, in the medium's sector size, on the drive's default medium or the smallest one it fits; MiniDiscs can't take one. `wp://` and `left_out` are as for `rdisk load`. |
+| `usb ports` | The USB ports, as `ports`: each one's `port` label (`1`, `2`... on the controllers, `1.2` on a hub), `state` (`empty`, `flash`, `device` or `off`), and for a flash drive its `image`, `wp` and `online` (the host can reach it), for any other device its `device` name. |
+| `usb plug <port> <path>` / `usb unplug <port>` | Plug a USB flash drive into a port, or pull it out. The path is a raw disk image, or a folder or an archive, which is built as a partitioned FAT disk of the default 256 MB or the smallest of 16 MB to 32 GB it fits; `wp://` and `left_out` are as for `rdisk load`. The drive goes in once the emulation has caught up, as when plugged from the menu: check with `usb ports`. |
 | `media put <name> <bytes>`, then the bytes | Receive a file from the client, for a client on another machine: the line is followed on the connection by exactly `<bytes>` raw bytes, saved as `automation-media/<name>` in the VM directory (created if needed), replacing a file of that name once all of it has arrived. `<name>` must stay in that folder: no `/`, `\` or `:`, and not `.` or `..`; any other name the OS refuses gets its error. Reply has `path`, to use with `fdd load` or `cd load`, and `bytes`. The machine runs on (or stays held) while the bytes arrive. If the name is bad or the file can't be written, the bytes are still read, and the reply is an error with the OS's reason; if `<bytes>` isn't a number, the connection is closed, since what follows can't be told from the next request. See [Media from a client](#media-from-a-client). |
 | `media remove <name>` | Delete a file received with `media put`. |
 | `log [<from> [<max>]]` | What 86Box has written to its log, from position `from` (bytes logged since startup; default 0) on, at most `max` bytes (default and limit 65536), as `text`: the last 64 KB are kept. With `from`, `next` (the `from` for the next read), `pos` (bytes logged so far) and `lost` (bytes asked for that were no longer kept). Includes warnings, which 86Box logs instead of showing them (see [Warnings](#warnings)); a release build logs little else. |
 | `reset hard` / `reset cad` | Hard reset, or send Ctrl+Alt+Del. |
-| `quit soft` | Soft power-off, like the GUI "Power off (soft)" button. Machine must not be held. |
+| `quit soft` | Press the machine's power button, like the GUI "ACPI shutdown" / "Suspend" action; a hard power-off on machines without one. Machine must not be held. |
 | `quit` | Power off and exit 86Box. |
 
 Numbers accept C syntax (`0x` hex, decimal).
@@ -245,6 +250,18 @@ and an automation client can share a machine:
 - While the machine is held, the stub still answers GDB: registers, memory,
   breakpoints and monitor commands work. A GDB `continue` or `step` takes
   effect when the CPU next runs, for example during an automation `step`.
+
+## ACPI sleep
+
+When the guest enters an ACPI sleeping state and pause on sleep is on (the
+default), the machine stays paused, also while held, until something wakes
+it: the `wake` command, or the UI's Resume when automation doesn't hold it.
+
+- A `step`, `wait` or `key` command that is running when the guest goes to
+  sleep ends at once, with `"stopped":"sleep"` in its reply. A `wait` that
+  ends this way has `"matched":false`.
+- While the guest sleeps, `step`, `wait` and `key` fail with an error that
+  says to send `wake` first.
 
 ## Determinism notes
 

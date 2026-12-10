@@ -39,9 +39,11 @@
 #include <86box/path.h>
 #include <86box/rom.h>
 #include <86box/log.h>
+#include <86box/midi_lcd.h>
 
 #include "clap/clap_host.h"
 #include "clap/clap_event_list.h"
+#include "clap/nuked_sc55_lcd.h"
 
 #define RENDER_RATE      100
 #define BUFFER_SEGMENTS  10
@@ -78,10 +80,13 @@ typedef struct soundcanvas {
     int  sample_rate;
     int  model_index;
 
+    /* LCD extension, NULL if the plugin doesn't have it */
+    const nuked_sc55_plugin_lcd_t *lcd_ext;
+    const clap_plugin_t           *lcd_plugin;
+
     /* audio buffers */
     float    *buf_left;
     float    *buf_right;
-    float    *out_buffer;        /* interleaved float stereo */
     int16_t  *out_buffer_int16;  /* interleaved int16 stereo */
     int       buf_size;          /* total buffer size in bytes */
     float     vol_ctrl;          /* Output gain */
@@ -242,13 +247,8 @@ soundcanvas_thread(void *param)
     int            frames_per_seg;
     int            seg_bytes;
 
-    if (sound_is_float) {
-        seg_bytes      = data->buf_size / BUFFER_SEGMENTS;
-        frames_per_seg = seg_bytes / (2 * (int)sizeof(float));
-    } else {
-        seg_bytes      = data->buf_size / BUFFER_SEGMENTS;
-        frames_per_seg = seg_bytes / (2 * (int)sizeof(int16_t));
-    }
+    seg_bytes      = data->buf_size / BUFFER_SEGMENTS;
+    frames_per_seg = seg_bytes / (2 * (int)sizeof(int16_t));
 
     thread_set_event(data->start_event);
 
@@ -269,61 +269,44 @@ soundcanvas_thread(void *param)
 
         thread_release_mutex(data->midi_mutex);
 
+        /* The LCD changes while the plugin renders. */
+        if (data->lcd_ext) {
+            nuked_sc55_lcd_state_t lcd;
+
+            if (data->lcd_ext->get_state(data->lcd_plugin, &lcd))
+                midi_lcd_set_sc55(lcd.enabled, lcd.ddram, lcd.cgram);
+        }
+
         /* Interleave into output buffer */
-        if (sound_is_float) {
-            float *buf = (float *)((uint8_t *)data->out_buffer + buf_pos);
+        int16_t *buf = (int16_t *)((uint8_t *)data->out_buffer_int16 + buf_pos);
 
-            for (int i = 0; i < frames_per_seg; i++) {
-                /* Apply sound card MIDI volume and filters */
-                if (filter_midi != NULL) {
-                    double dl = (double) (data->buf_left[i] * data->vol_ctrl);
-                    double dr = (double) (data->buf_right[i] * data->vol_ctrl);
-                    filter_midi(0, &dl, filter_midi_p);
-                    filter_midi(1, &dr, filter_midi_p);
-                    buf[i * 2 + 0] = (float) dl;
-                    buf[i * 2 + 1] = (float) dr;
-                } else {
-                    buf[i * 2 + 0] = data->buf_left[i] * data->vol_ctrl;
-                    buf[i * 2 + 1] = data->buf_right[i] * data->vol_ctrl;
-                }
+        for (int i = 0; i < frames_per_seg; i++) {
+            float l = data->buf_left[i]  * 32767.0f * data->vol_ctrl;
+            float r = data->buf_right[i] * 32767.0f * data->vol_ctrl;
+
+            /* Apply sound card MIDI volume and filters */
+            if (filter_midi != NULL) {
+                double dl = (double) l;
+                double dr = (double) r;
+                filter_midi(0, &dl, filter_midi_p);
+                filter_midi(1, &dr, filter_midi_p);
+                l = (float) dl;
+                r = (float) dr;
             }
-            buf_pos += seg_bytes;
-            if (buf_pos >= data->buf_size) {
-                givealbuffer_midi(data->out_buffer,
-                                  data->buf_size / (int)sizeof(float));
-                buf_pos = 0;
-            }
-        } else {
-            int16_t *buf = (int16_t *)((uint8_t *)data->out_buffer_int16 + buf_pos);
 
-            for (int i = 0; i < frames_per_seg; i++) {
-                float l = data->buf_left[i]  * 32767.0f * data->vol_ctrl;
-                float r = data->buf_right[i] * 32767.0f * data->vol_ctrl;
+            if (l >  32767.0f) l =  32767.0f;
+            if (l < -32768.0f) l = -32768.0f;
+            if (r >  32767.0f) r =  32767.0f;
+            if (r < -32768.0f) r = -32768.0f;
 
-                /* Apply sound card MIDI volume and filters */
-                if (filter_midi != NULL) {
-                    double dl = (double) l;
-                    double dr = (double) r;
-                    filter_midi(0, &dl, filter_midi_p);
-                    filter_midi(1, &dr, filter_midi_p);
-                    l = (float) dl;
-                    r = (float) dr;
-                }
-
-                if (l >  32767.0f) l =  32767.0f;
-                if (l < -32768.0f) l = -32768.0f;
-                if (r >  32767.0f) r =  32767.0f;
-                if (r < -32768.0f) r = -32768.0f;
-
-                buf[i * 2 + 0] = (int16_t)l;
-                buf[i * 2 + 1] = (int16_t)r;
-            }
-            buf_pos += seg_bytes;
-            if (buf_pos >= data->buf_size) {
-                givealbuffer_midi(data->out_buffer_int16,
-                                  data->buf_size / (int)sizeof(int16_t));
-                buf_pos = 0;
-            }
+            buf[i * 2 + 0] = (int16_t)l;
+            buf[i * 2 + 1] = (int16_t)r;
+        }
+        buf_pos += seg_bytes;
+        if (buf_pos >= data->buf_size) {
+            givealbuffer_midi(data->out_buffer_int16,
+                              data->buf_size / (int)sizeof(int16_t));
+            buf_pos = 0;
         }
     }
 }
@@ -451,6 +434,14 @@ soundcanvas_init(UNUSED(const device_t *info))
     /* Set up volume control */
     data->vol_ctrl = (device_get_config_int("output_gain") / 100.0f);
 
+    /* Plugin versions without the LCD extension show no LCD. Look it up
+       before activating: the plugin only tracks the LCD for hosts that did. */
+    data->lcd_ext = (const nuked_sc55_plugin_lcd_t *) clap_host_get_extension(data->clap_inst, NUKED_SC55_EXT_LCD,
+                                                                              &data->lcd_plugin);
+    scanvas_log(data->log, "Sound Canvas: LCD extension %s\n", data->lcd_ext ? "found" : "not found");
+    if (data->lcd_ext)
+        midi_lcd_set_type(MIDI_LCD_SC55);
+
     /* Activate plugin */
     clap_host_activate(data->clap_inst, data->sample_rate);
 
@@ -463,15 +454,8 @@ soundcanvas_init(UNUSED(const device_t *info))
     data->buf_right = (float *)calloc((size_t)frames_per_seg, sizeof(float));
 
     /* Allocate interleaved output buffer */
-    if (sound_is_float) {
-        data->buf_size         = frames_per_seg * 2 * (int)sizeof(float) * BUFFER_SEGMENTS;
-        data->out_buffer       = (float *)calloc(1, (size_t)data->buf_size);
-        data->out_buffer_int16 = NULL;
-    } else {
-        data->buf_size         = frames_per_seg * 2 * (int)sizeof(int16_t) * BUFFER_SEGMENTS;
-        data->out_buffer       = NULL;
-        data->out_buffer_int16 = (int16_t *)calloc(1, (size_t)data->buf_size);
-    }
+    data->buf_size         = frames_per_seg * 2 * (int)sizeof(int16_t) * BUFFER_SEGMENTS;
+    data->out_buffer_int16 = (int16_t *)calloc(1, (size_t)data->buf_size);
 
     al_set_midi(data->sample_rate, data->buf_size);
 
@@ -518,6 +502,11 @@ soundcanvas_close(void *priv)
     data->start_event = NULL;
 
     /* Destroy CLAP instance */
+    if (data->lcd_ext) {
+        midi_lcd_set_type(MIDI_LCD_NONE);
+        data->lcd_ext    = NULL;
+        data->lcd_plugin = NULL;
+    }
     if (data->clap_inst) {
         clap_host_destroy(data->clap_inst);
         data->clap_inst = NULL;
@@ -529,12 +518,10 @@ soundcanvas_close(void *priv)
 
     free(data->buf_left);
     free(data->buf_right);
-    free(data->out_buffer);
     free(data->out_buffer_int16);
 
     data->buf_left         = NULL;
     data->buf_right        = NULL;
-    data->out_buffer       = NULL;
     data->out_buffer_int16 = NULL;
 
     if (data->log != NULL) {

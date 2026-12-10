@@ -22,26 +22,38 @@ typedef enum {
     RAMDAC_MAX
 } mach_ramdac_type;
 
+typedef enum {
+    ATI4400 = 0,
+    ATI4402,
+    EISA_TYPE_ID_MAX,
+} mach_eisa_id_type;
+
 typedef struct mach_t {
+    struct mach_t *reset_state;
     ati_eeprom_t eeprom;
     svga_t       svga;
 
     rom_t         bios_rom;
     rom_t         bios_rom2;
     mem_mapping_t mmio_linear_mapping;
-    mem_mapping_t banked_mapping;
+    mem_mapping_t rom_window[4];
 
     void *log;
 
     int mca_bus;
     int pci_bus;
     int vlb_bus;
+    int eisa_bus;
     int has_bios;
     int bus_width_8bit;
+    int rom_paged;
     uint8_t  byte_latch;
     uint16_t byte_rd;
     int      byte_rd_valid;
 
+    uint8_t slot;
+    uint8_t rom_setup;
+    uint8_t setup_opt;
     uint8_t regs[256];
     uint8_t pci_regs[256];
     uint8_t int_line;
@@ -50,6 +62,7 @@ typedef struct mach_t {
 
     int index;
     mach_ramdac_type ramdac_type;
+    mach_eisa_id_type eisa_id_type;
     int old_mode;
 
     uint16_t config1;

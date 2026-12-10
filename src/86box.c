@@ -12,6 +12,7 @@
  *          Miran Grca, <mgrca8@gmail.com>
  *          Fred N. van Kempen, <decwiz@yahoo.com>
  *          Jasmine Iwanek, <jriwanek@gmail.com>
+ *          Marcos Alves
  *
  *          Copyright 2008-2020 Sarah Walker.
  *          Copyright 2016-2020 Miran Grca.
@@ -20,6 +21,7 @@
  *          Copyright 2021      dob205
  *          Copyright 2021      Andreas J. Reichel.
  *          Copyright 2021-2026 Jasmine Iwanek.
+ *          Copyright 2026      Marcos Alves.
  */
 #include <inttypes.h>
 #include <stdarg.h>
@@ -43,6 +45,7 @@
 #endif
 
 #define HAVE_STDARG_H
+#define PCLOG_IMPLEMENTATION
 #include <86box/86box.h>
 #include <86box/config.h>
 #include <86box/mem.h>
@@ -60,6 +63,7 @@
 #include <86box/random.h>
 #include <86box/nvr.h>
 #include <86box/machine.h>
+#include <86box/weitek.h>
 #include <86box/bugger.h>
 #include <86box/postcard.h>
 #include <86box/unittester.h>
@@ -70,9 +74,14 @@
 #include <86box/isamem.h>
 #include <86box/isarom.h>
 #include <86box/isartc.h>
+#include <86box/pcmcia.h>
 #include <86box/lpt.h>
 #include <86box/serial.h>
 #include <86box/keyboard.h>
+#include <86box/vid_video_input.h>
+#include <86box/fm_radio.h>
+#include <86box/tv_station.h>
+#include <86box/vid_capture.h>
 #include <86box/mouse.h>
 #include <86box/gameport.h>
 #include <86box/fdd.h>
@@ -89,6 +98,7 @@
 #include <86box/rdisk.h>
 #include <86box/mo.h>
 #include <86box/scsi_tape.h>
+#include <86box/md.h>
 #include <86box/scsi_disk.h>
 #include <86box/thread.h>
 #include <86box/network.h>
@@ -110,7 +120,7 @@
 #else
 #    define AUTOMATION_ACTIVE 0
 #endif
-#include <86box/machine_status.h>
+#include <86box/indicator.h>
 #include <86box/acpi.h>
 #include <86box/nv/vid_nv_rivatimer.h>
 #include <86box/vfio.h>
@@ -130,6 +140,8 @@ int tracing_on = 0;
 /* Commandline options. */
 int dump_on_exit        = 0; /* (O) dump regs on exit */
 int start_in_fullscreen = 0; /* (O) start in fullscreen */
+int start_fast_forward  = 0; /* (O) start in fast forward mode */
+int start_paused        = 0; /* (O) start paused */
 #ifdef _WIN32
 int force_debug = 0; /* (O) force debug output */
 #endif
@@ -160,6 +172,7 @@ int      auto_dialog_paused                     = 0;
 int      window_remember;
 int      vid_resize;                                              /* (C) allow resizing */
 int      invert_display                         = 0;              /* (C) invert the display */
+int      disable_doubling                       = 0;              /* (C) disable pixel and line doubling */
 int      suppress_overscan                      = 0;              /* (C) suppress overscans */
 int      lang_id                                = 0;              /* (G) language id */
 int      scale                                  = 0;              /* (C) screen scale factor */
@@ -187,9 +200,8 @@ int      mcamem_type[MCAMEM_MAX]                = { 0, 0, 0, 0 }; /* (C) enable 
 int      isamem_type[ISAMEM_MAX]                = { 0, 0, 0, 0 }; /* (C) enable ISA mem cards */
 int      isarom_type[ISAROM_MAX]                = { 0, 0, 0, 0 }; /* (C) enable ISA ROM cards */
 int      isartc_type                            = 0;              /* (C) enable ISA RTC card */
-int      gfxcard[GFXCARD_MAX]                   = { 0, 0 };       /* (C) graphics/video card */
+int      gfxcard[GFXCARD_MAX]                   = { 0 };          /* (C) graphics/video card */
 int      show_second_monitors                   = 1;              /* (C) show non-primary monitors */
-int      sound_is_float                         = 1;              /* (C) sound uses FP values */
 char     sound_input_dev_name[512]              = { 0 };          /* (C) name of sound input device  */
 int      sound_input_enabled                    = 0;              /* (C) enable sound input  */
 int      sound_sample_rate                      = FREQ_48000;     /* (C) sound output sample rate */
@@ -199,6 +211,7 @@ int      powervr_enabled                        = 0;              /* (C) video o
 int      ibm8514_standalone_enabled             = 0;              /* (C) video option */
 int      xga_standalone_enabled                 = 0;              /* (C) video option */
 int      da2_standalone_enabled                 = 0;              /* (C) video option */
+int      pc98_wab_enabled                       = 0;              /* (C) video option */
 uint32_t mem_size                               = 0;              /* (C) memory size (Installed on
                                                                          system board)*/
 uint32_t isa_mem_size                           = 0;              /* (C) memory size (ISA Memory Cards) */
@@ -214,7 +227,6 @@ int      confirm_reset                          = 1;              /* (G) enable 
 int      confirm_exit                           = 1;              /* (G) enable exit confirmation */
 int      confirm_save                           = 1;              /* (G) enable save confirmation */
 int      chd_precache_level                     = 0;              /* (G) CHD precache level */
-int      fast_forward_new_machines              = 0;              /* (G) New machines start in fast forward */
 int      pit_mode                               = -1;             /* (C) force setting PIT mode */
 int      fm_driver                              = 0;              /* (C) select FM sound driver */
 int      open_dir_usr_path                      = 0;              /* (G) default file open dialog directory
@@ -225,7 +237,8 @@ int      do_auto_pause                          = 0;              /* (G) Auto-pa
                                                                          loss */
 int      do_auto_dialog_pause                   = 0;              /* (G) Auto-pause the emulator on dialog boxes */
 int      force_constant_mouse                   = 0;              /* (C) Force constant updating of the mouse */
-int      fast_forward_on_start                  = 0;              /* (C) Start the machine in fast forward */
+int      pause_on_sleep                         = 1;              /* (C) Pause the emulator while the guest
+                                                                         is in an ACPI sleeping state */
 int      hook_enabled                           = 1;              /* (C) Keyboard hook is enabled */
 int      test_mode                              = 0;              /* (C) Test mode */
 char     uuid[MAX_UUID_LEN]                     = { '\0' };       /* (C) UUID or machine identifier */
@@ -259,7 +272,8 @@ vfio_device_conf_t vfio_device_conf[VFIO_DEVICE_MAX] = { 0 };    /* (C) VFIO pas
 
 double   video_gl_input_scale = 1.0;                              /* (C) OpenGL 3.x input scale */
 int      video_gl_input_scale_mode = FULLSCR_SCALE_FULL;          /* (C) OpenGL 3.x input stretch mode */
-int      color_scheme = 0;                                        /* (C) Color scheme of UI (Windows-only) */
+int      color_scheme = 0;                                        /* (C) Color scheme of UI */
+char     ui_style[64] = { 0 };                                    /* (C) Qt style of UI, empty for the default */
 int      fdd_sounds_enabled = 1;                                  /* (C) Floppy drive sounds enabled */
 int      is_new_808x = 0;                                         /* (C) Use the new 808x code. */
 
@@ -807,6 +821,8 @@ pc_show_usage(void)
             "--automation-insecure\t\t- TCP: accept clients without a token (any local process,\n"
             "\t\t\t\t  or with --automation-allow-remote anyone, controls the machine)\n"
 #endif
+            "--fast-forward\t\t- start with fast forward enabled\n"
+            "--paused\t\t\t- start with the machine paused\n"
             "-A or --assetpath path\t\t- set 'path' to be asset path\n"
 #ifdef SHOW_EXTRA_PARAMS
             "-C or --config path\t\t- set 'path' to be config file\n"
@@ -888,6 +904,7 @@ pc_init(int argc, char *argv[])
     char            *global = NULL;
     char            *p;
     char             temp[2048];
+    char             vm_path[1024];
     char            *fn[FDD_NUM] = { NULL };
     int              window_x_1 = 0;
     int              window_y_1 = 0;
@@ -1018,6 +1035,10 @@ usage:
         } else if (!strcasecmp(argv[c], "--automation-insecure")) {
             automation_insecure = 1;
 #endif
+        } else if (!strcasecmp(argv[c], "--fast-forward")) {
+            start_fast_forward = 1;
+        } else if (!strcasecmp(argv[c], "--paused")) {
+            start_paused = 1;
         } else if (!strcasecmp(argv[c], "--fullscreen") || !strcasecmp(argv[c], "-F")) {
             start_in_fullscreen = 1;
         } else if (!strcasecmp(argv[c], "--logfile") || !strcasecmp(argv[c], "-L")) {
@@ -1223,8 +1244,57 @@ usage:
             plat_dir_create(usr_path);
     }
 
+    /* The VM path given with --vmpath, if any. */
+    strcpy(vm_path, usr_path);
+
+    /* Grab the name of the configuration file. */
+    if (cfg == NULL)
+        cfg = CONFIG_FILE;
+
+    /*
+     * If the configuration file name has (part of)
+     * a pathname, consider that to be part of the
+     * actual working directory.
+     *
+     * This can happen when people load a config
+     * file using the UI, for example.
+     */
+    p = path_get_filename(cfg);
+    if (cfg != p) {
+        /*
+         * OK, the configuration file name has a
+         * path component. Separate the two, and
+         * add the path component to the cfg path.
+         */
+        *(p - 1) = '\0';
+
+        /*
+         * If this is an absolute path, keep it, as
+         * there is probably have a reason to do so.
+         * Otherwise, assume the pathname given is
+         * relative to whatever the usr_path is.
+         */
+        if (path_abs(cfg))
+            strcpy(usr_path, cfg);
+        else
+            strcat(usr_path, cfg);
+    }
+
+    /* Make sure we have a trailing backslash. */
+    path_slash(usr_path);
+
+    /* At this point, we can safely create the full path name. */
+    path_append_filename(cfg_path, usr_path, p);
+
+    /*
+     * Without --vmpath, the VM-local ROM and asset paths
+     * are in the directory of the configuration file.
+     */
+    if (ppath == NULL)
+        strcpy(vm_path, usr_path);
+
     // Add the VM-local ROM path.
-    path_append_filename(temp, usr_path, "roms");
+    path_append_filename(temp, vm_path, "roms");
     rom_add_path(temp);
 
     // Add the standard ROM path in the same directory as the executable.
@@ -1234,7 +1304,7 @@ usage:
     plat_init_rom_paths();
 
     // Add the VM-local asset path.
-    path_append_filename(temp, usr_path, "assets");
+    path_append_filename(temp, vm_path, "assets");
     asset_add_path(temp);
 
     // Add the standard asset path in the same directory as the executable.
@@ -1320,48 +1390,11 @@ usage:
     } else
         asset_path[0] = '\0';
 
-    /* Grab the name of the configuration file. */
-    if (cfg == NULL)
-        cfg = CONFIG_FILE;
-
-    /*
-     * If the configuration file name has (part of)
-     * a pathname, consider that to be part of the
-     * actual working directory.
-     *
-     * This can happen when people load a config
-     * file using the UI, for example.
-     */
-    p = path_get_filename(cfg);
-    if (cfg != p) {
-        /*
-         * OK, the configuration file name has a
-         * path component. Separate the two, and
-         * add the path component to the cfg path.
-         */
-        *(p - 1) = '\0';
-
-        /*
-         * If this is an absolute path, keep it, as
-         * there is probably have a reason to do so.
-         * Otherwise, assume the pathname given is
-         * relative to whatever the usr_path is.
-         */
-        if (path_abs(cfg))
-            strcpy(usr_path, cfg);
-        else
-            strcat(usr_path, cfg);
-    }
-
     /* Make sure we have a trailing backslash. */
-    path_slash(usr_path);
     if (rom_path[0] != '\0')
         path_slash(rom_path);
     if (asset_path[0] != '\0')
         path_slash(asset_path);
-
-    /* At this point, we can safely create the full path name. */
-    path_append_filename(cfg_path, usr_path, p);
 
     /* Build the global configuration file path. */
     if (global == NULL) {
@@ -1477,6 +1510,13 @@ usage:
             pclog("# Asset path: %s\n", cur_asset_path->path);
         }
 
+        /* Set before the CPU thread exists, so they apply from the first quantum;
+           the frontends pick the state up from runctl when the thread starts. */
+        if (start_fast_forward)
+            runctl_set_mode(RUN_MODE_FAST);
+        if (start_paused)
+            runctl_pause(RUN_PAUSE_USER);
+
         /*
          * We are about to read the configuration file, which MAY
          * put data into global variables (the hard- and floppy
@@ -1490,6 +1530,7 @@ usage:
         rdisk_global_init();
         mo_global_init();
         tape_global_init();
+        md_global_init();
 
         /*
            Set the ID of all the floppy drives so their configuration
@@ -1669,26 +1710,12 @@ pc_init_modules(void)
         }
     }
 
-    // TODO
-    for (uint8_t i = 1; i < GFXCARD_MAX; i ++) {
+    for (int i = 1; i < GFXCARD_MAX; i++) {
         if (!video_card_available(gfxcard[i])) {
             memset(tempc, 0, sizeof(tempc));
             device_get_name(video_card_getdevice(gfxcard[i]), 0, tempc);
             snprintf(temp, sizeof_w(temp), plat_get_string(STRING_HW_NOT_AVAILABLE_DEVICE), tempc);
             ui_msgbox_header(MBX_WARNING, plat_get_string(STRING_HW_NOT_AVAILABLE_TITLE), temp);
-            gfxcard[i] = 0;
-        }
-    }
-
-    /* A card that cannot drive a second monitor must not be initialised in a secondary
-       slot, even when an older configuration file still names one. */
-    for (uint8_t i = 1; i < GFXCARD_MAX; i++) {
-        if ((gfxcard[i] == VID_NONE) || (gfxcard[i] == VID_INTERNAL) || (gfxcard[i] == VID_EXTERNAL))
-            continue;
-        if (!video_card_is_secondary(machine, gfxcard[0], gfxcard[i])) {
-            memset(tempc, 0, sizeof(tempc));
-            device_get_name(video_card_getdevice(gfxcard[i]), 0, tempc);
-            pclog("Video card #%i \"%s\" cannot drive a secondary display, disabling it.\n", i + 1, tempc);
             gfxcard[i] = VID_NONE;
         }
     }
@@ -1738,7 +1765,7 @@ pc_init_modules(void)
 
     video_reset_close();
 
-    machine_status_init();
+    indicator_init();
 
     serial_set_next_inst(0);
 
@@ -1901,10 +1928,11 @@ pc_reset_hard_close(void)
     mo_close();
 
     tape_close();
+    md_close();
 
     scsi_disk_close();
 
-    closeal();
+    sound_output_close();
 
     video_reset_close();
 
@@ -1961,6 +1989,11 @@ pc_reset_hard_init(void)
 
     /* Initialize the actual machine and its basic modules. */
     machine_init();
+
+    if (machine_has_bus(machine, MACHINE_BUS_PCI) && capture_card_type != CAPTURE_CARD_NONE) {
+        capture_card_reset();
+        video_input_sync_active();
+    }
 
     /* Reset some basic devices. */
     shadowbios = 0;
@@ -2036,6 +2069,7 @@ pc_reset_hard_init(void)
     mo_hard_reset();
 
     tape_hard_reset();
+    md_hard_reset();
 
     rdisk_hard_reset();
 
@@ -2045,6 +2079,14 @@ pc_reset_hard_init(void)
 
     /* Reset any ISA RTC cards. */
     isartc_reset();
+
+    if (weitek_fitted())
+        device_add(&weitek_3167_device);
+    else if (weitek_4167_fitted())
+        device_add(&weitek_4167_device);
+
+    /* The PC Card controller and its cards, if fitted. */
+    pcmcia_reset();
 
     /* Initialize the Voodoo cards here inorder to minimize
        the chances of the SCSI controller ending up on the bridge. */
@@ -2164,11 +2206,15 @@ pc_close(UNUSED(thread_t *ptr))
         dumpregs(0);
 #endif
 
-    video_close();
+    video_input_shutdown();
+    tv_station_close();
+    fm_radio_close();
 
     sound_close();
 
     device_close_all();
+
+    video_close();
 
     scsi_device_close_all();
 
@@ -2187,6 +2233,7 @@ pc_close(UNUSED(thread_t *ptr))
     mo_close();
 
     tape_close();
+    md_close();
 
     scsi_disk_close();
 
@@ -2225,7 +2272,10 @@ pc_run(void)
         acpi_sleep_run(pc_block_cycles(&pc_block, cpu_s->rspeed, force_10ms ? 100 : 1000));
     else
         debugger_cpu_exec(pc_block_cycles(&pc_block, cpu_s->rspeed, force_10ms ? 100 : 1000));
-    runctl_quantum_done(force_10ms ? 10000 : 1000);
+    runctl_thread_quantum_done(force_10ms ? 10000 : 1000);
+    /* Start or stop the emulated keyboard's repeat for keys the UI thread
+       pressed or released during the block. */
+    keyboard_repeat_poll();
 #ifdef USE_GDBSTUB /* avoid a KBC FIFO overflow when CPU emulation is stalled */
     if (gdbstub_step == GDBSTUB_EXEC) {
 #endif
@@ -2253,12 +2303,12 @@ pc_onesec(void)
 }
 
 void
-set_screen_size_monitor(int x, int y, int monitor_index)
+set_screen_size_monitor(int x, int y, monitor_t *monitor)
 {
-    int    temp_overscan_x = monitors[monitor_index].mon_overscan_x;
-    int    temp_overscan_y = monitors[monitor_index].mon_overscan_y;
-    int    is_svga         = (video_get_type_monitor(monitor_index) == VIDEO_FLAG_TYPE_SPECIAL) ||
-                             (video_get_type_monitor(monitor_index) == VIDEO_FLAG_TYPE_8514);
+    int    temp_overscan_x = monitor->mon_overscan_x;
+    int    temp_overscan_y = monitor->mon_overscan_y;
+    int    is_svga         = (video_get_type_monitor(monitor) == VIDEO_FLAG_TYPE_SPECIAL) ||
+                             (video_get_type_monitor(monitor) == VIDEO_FLAG_TYPE_8514);
     double dx;
     double dy;
     double dtx;
@@ -2278,8 +2328,8 @@ set_screen_size_monitor(int x, int y, int monitor_index)
         y = 2048;
 
     /* Save the new values as "real" (unscaled) resolution. */
-    monitors[monitor_index].mon_unscaled_size_x = x;
-    monitors[monitor_index].mon_efscrnsz_y      = y;
+    monitor->mon_unscaled_size_x = x;
+    monitor->mon_efscrnsz_y      = y;
 
     if (suppress_overscan)
         temp_overscan_x = temp_overscan_y = 0;
@@ -2305,99 +2355,95 @@ set_screen_size_monitor(int x, int y, int monitor_index)
                 /* EGA/(S)VGA without overscan */
                 dy = (dx / 4.0) * 3.0;
         }
-        monitors[monitor_index].mon_unscaled_size_y = (int) dy;
-    } else if (force_device_aspect && monitors[monitor_index].mon_device_aspect_x > 0 &&
-               monitors[monitor_index].mon_device_aspect_y > 0) {
-        monitors[monitor_index].mon_unscaled_size_y =
-            x * monitors[monitor_index].mon_device_aspect_y /
-            monitors[monitor_index].mon_device_aspect_x;
+        monitor->mon_unscaled_size_y = (int) dy;
+    } else if (force_device_aspect && monitor->mon_device_aspect_x > 0 &&
+               monitor->mon_device_aspect_y > 0) {
+        monitor->mon_unscaled_size_y =
+            x * monitor->mon_device_aspect_y /
+            monitor->mon_device_aspect_x;
     } else
-        monitors[monitor_index].mon_unscaled_size_y = monitors[monitor_index].mon_efscrnsz_y;
+        monitor->mon_unscaled_size_y = monitor->mon_efscrnsz_y;
 
     switch (scale) {
         case 0: /* 50% */
-            monitors[monitor_index].mon_scrnsz_x = (monitors[monitor_index].mon_unscaled_size_x >> 1);
-            monitors[monitor_index].mon_scrnsz_y = (monitors[monitor_index].mon_unscaled_size_y >> 1);
+            monitor->mon_scrnsz_x = (monitor->mon_unscaled_size_x >> 1);
+            monitor->mon_scrnsz_y = (monitor->mon_unscaled_size_y >> 1);
             break;
 
         case 1: /* 100% */
-            monitors[monitor_index].mon_scrnsz_x = monitors[monitor_index].mon_unscaled_size_x;
-            monitors[monitor_index].mon_scrnsz_y = monitors[monitor_index].mon_unscaled_size_y;
+            monitor->mon_scrnsz_x = monitor->mon_unscaled_size_x;
+            monitor->mon_scrnsz_y = monitor->mon_unscaled_size_y;
             break;
 
         case 2: /* 150% */
-            monitors[monitor_index].mon_scrnsz_x = ((monitors[monitor_index].mon_unscaled_size_x * 3) >> 1);
-            monitors[monitor_index].mon_scrnsz_y = ((monitors[monitor_index].mon_unscaled_size_y * 3) >> 1);
+            monitor->mon_scrnsz_x = ((monitor->mon_unscaled_size_x * 3) >> 1);
+            monitor->mon_scrnsz_y = ((monitor->mon_unscaled_size_y * 3) >> 1);
             break;
 
         case 3: /* 200% */
-            monitors[monitor_index].mon_scrnsz_x = (monitors[monitor_index].mon_unscaled_size_x << 1);
-            monitors[monitor_index].mon_scrnsz_y = (monitors[monitor_index].mon_unscaled_size_y << 1);
+            monitor->mon_scrnsz_x = (monitor->mon_unscaled_size_x << 1);
+            monitor->mon_scrnsz_y = (monitor->mon_unscaled_size_y << 1);
             break;
 
         case 4: /* 300% */
-            monitors[monitor_index].mon_scrnsz_x = (monitors[monitor_index].mon_unscaled_size_x * 3);
-            monitors[monitor_index].mon_scrnsz_y = (monitors[monitor_index].mon_unscaled_size_y * 3);
+            monitor->mon_scrnsz_x = (monitor->mon_unscaled_size_x * 3);
+            monitor->mon_scrnsz_y = (monitor->mon_unscaled_size_y * 3);
             break;
 
         case 5: /* 400% */
-            monitors[monitor_index].mon_scrnsz_x = (monitors[monitor_index].mon_unscaled_size_x << 2);
-            monitors[monitor_index].mon_scrnsz_y = (monitors[monitor_index].mon_unscaled_size_y << 2);
+            monitor->mon_scrnsz_x = (monitor->mon_unscaled_size_x << 2);
+            monitor->mon_scrnsz_y = (monitor->mon_unscaled_size_y << 2);
             break;
 
         case 6: /* 500% */
-            monitors[monitor_index].mon_scrnsz_x = (monitors[monitor_index].mon_unscaled_size_x * 5);
-            monitors[monitor_index].mon_scrnsz_y = (monitors[monitor_index].mon_unscaled_size_y * 5);
+            monitor->mon_scrnsz_x = (monitor->mon_unscaled_size_x * 5);
+            monitor->mon_scrnsz_y = (monitor->mon_unscaled_size_y * 5);
             break;
 
         case 7: /* 600% */
-            monitors[monitor_index].mon_scrnsz_x = (monitors[monitor_index].mon_unscaled_size_x * 6);
-            monitors[monitor_index].mon_scrnsz_y = (monitors[monitor_index].mon_unscaled_size_y * 6);
+            monitor->mon_scrnsz_x = (monitor->mon_unscaled_size_x * 6);
+            monitor->mon_scrnsz_y = (monitor->mon_unscaled_size_y * 6);
             break;
 
         case 8: /* 700% */
-            monitors[monitor_index].mon_scrnsz_x = (monitors[monitor_index].mon_unscaled_size_x * 7);
-            monitors[monitor_index].mon_scrnsz_y = (monitors[monitor_index].mon_unscaled_size_y * 7);
+            monitor->mon_scrnsz_x = (monitor->mon_unscaled_size_x * 7);
+            monitor->mon_scrnsz_y = (monitor->mon_unscaled_size_y * 7);
             break;
 
         case 9: /* 800% */
-            monitors[monitor_index].mon_scrnsz_x = (monitors[monitor_index].mon_unscaled_size_x << 3);
-            monitors[monitor_index].mon_scrnsz_y = (monitors[monitor_index].mon_unscaled_size_y << 3);
+            monitor->mon_scrnsz_x = (monitor->mon_unscaled_size_x << 3);
+            monitor->mon_scrnsz_y = (monitor->mon_unscaled_size_y << 3);
             break;
 
         default:
             break;
     }
 
-    plat_resize_request(monitors[monitor_index].mon_scrnsz_x, monitors[monitor_index].mon_scrnsz_y, monitor_index);
+    plat_resize_request(monitor->mon_scrnsz_x, monitor->mon_scrnsz_y, monitor);
 }
 
-void
-set_screen_size(int x, int y)
+static void
+resize_monitor(monitor_t *monitor, void *priv)
 {
-    set_screen_size_monitor(x, y, monitor_index_global);
-}
-
-void
-reset_screen_size_monitor(int monitor_index)
-{
-    set_screen_size(monitors[monitor_index].mon_unscaled_size_x, monitors[monitor_index].mon_efscrnsz_y);
+    const int natural = *(const int *) priv;
+    set_screen_size_monitor(monitor->mon_unscaled_size_x,
+                            natural ? monitor->mon_unscaled_size_y : monitor->mon_efscrnsz_y,
+                            monitor);
 }
 
 void
 reset_screen_size(void)
 {
-    for (uint8_t i = 0; i < MONITORS_NUM; i++)
-        set_screen_size(monitors[i].mon_unscaled_size_x, monitors[i].mon_efscrnsz_y);
+    int natural = 0;
+    video_monitor_for_each(resize_monitor, &natural);
 }
 
 void
 set_screen_size_natural(void)
 {
-    for (uint8_t i = 0; i < MONITORS_NUM; i++)
-        set_screen_size(monitors[i].mon_unscaled_size_x, monitors[i].mon_unscaled_size_y);
+    int natural = 1;
+    video_monitor_for_each(resize_monitor, &natural);
 }
-
 
 // Helper to find an accelerator key and return it's index in acc_keys
 int FindAccelerator(const char *name) {

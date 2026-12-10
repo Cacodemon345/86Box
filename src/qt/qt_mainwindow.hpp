@@ -2,6 +2,7 @@
 #define QT_MAINWINDOW_HPP
 
 #include <QMainWindow>
+#include <QByteArray>
 #include <QLabel>
 #include <QEvent>
 #include <QFocusEvent>
@@ -10,10 +11,14 @@
 #include <QIcon>
 
 #include <memory>
-#include <array>
+#include <vector>
+#include <shared_mutex>
+#include <mutex>
 #include <atomic>
 
 #include "qt_vmmanager_protocol.hpp"
+
+struct monitor_t;
 
 class MediaMenu;
 class RendererStack;
@@ -24,6 +29,7 @@ class MainWindow;
 }
 
 class MachineStatus;
+class MidiLcdWindow;
 
 class MainWindow : public QMainWindow {
     Q_OBJECT
@@ -34,7 +40,7 @@ public:
 
     void         showMessage(int flags, const QString &header, const QString &message, bool richText);
     QString      getTitle();
-    void         blitToWidget(int x, int y, int w, int h, int monitor_index);
+    void         blitToWidget(int x, int y, int w, int h, monitor_t *monitor);
     QSize        getRenderWidgetSize();
     void         setSendKeyboardInput(bool enabled);
     void         reloadAllRenderers();
@@ -44,9 +50,11 @@ public:
 
     QString mouseStringUncaptured;
     QString mouseStringCaptured;
+    QString inputStringUncaptured;
+    QString inputStringCaptured;
     void    updateMouseStrings();
 
-    std::array<std::unique_ptr<RendererStack>, 8> renderers;
+    std::vector<std::unique_ptr<RendererStack>> renderers;
 signals:
     void paint(const QImage &image);
     void resizeContents(int w, int h);
@@ -58,9 +66,9 @@ signals:
     void updateStatusBarTip(int tag);
     void updateMenuResizeOptions();
     void updateWindowRememberOption();
-    void initRendererMonitor(int monitor_index);
+    void initRendererMonitor(monitor_t *monitor);
     void destroyRendererMonitor(int monitor_index);
-    void initRendererMonitorForNonQtThread(int monitor_index);
+    void initRendererMonitorForNonQtThread(monitor_t *monitor);
     void destroyRendererMonitorForNonQtThread(int monitor_index);
     void forceInterpretationCompleted();
     void hardResetCompleted();
@@ -81,7 +89,7 @@ public slots:
     void showSettings();
     void hardReset();
     void togglePause();
-    void initRendererMonitorSlot(int monitor_index);
+    void initRendererMonitorSlot(monitor_t *monitor);
     void destroyRendererMonitorSlot(int monitor_index);
     void updateStatusEmptyIcons();
     void updateUiPauseState();
@@ -132,6 +140,7 @@ private slots:
     void on_actionHide_status_bar_triggered();
     void on_actionHide_tool_bar_triggered();
     void on_actionUpdate_status_bar_icons_triggered();
+    void on_actionShow_USB_activity_triggered();
     void on_actionTake_screenshot_triggered();
     void on_actionTake_raw_screenshot_triggered();
     void on_actionCopy_screenshot_triggered();
@@ -142,12 +151,13 @@ private slots:
     void on_actionPreferences_triggered();
     void on_actionRenderer_options_triggered();
     void on_actionFast_forward_triggered();
-    void on_actionFast_forward_on_start_triggered();
 
     void refreshMediaMenu();
     void showMessage_(int flags, const QString &header, const QString &message, bool richText, std::atomic_bool *done = nullptr);
 
+    void on_actionPCI_devices_triggered();
     void on_actionMCA_devices_triggered();
+    void on_actionEISA_devices_triggered();
     void on_actionMemory_viewer_triggered();
 
 protected:
@@ -171,6 +181,7 @@ private slots:
     void on_actionCursor_Puck_triggered();
 
     void on_actionACPI_Shutdown_triggered();
+    void on_actionPower_off_triggered();
 
 private slots:
     void on_actionShow_non_primary_monitors_triggered();
@@ -187,15 +198,30 @@ private:
     Ui::MainWindow                *ui;
     std::unique_ptr<MachineStatus> status;
     std::shared_ptr<MediaMenu>     mm;
+    QByteArray                    appliedVideoInputFfmpegPath;
     QMenu                         *dynarecMenu  = nullptr;
     QActionGroup                  *midiOutGroup = nullptr;
+    QActionGroup                  *mainMonitorActions = nullptr;
+    // Blit workers read monitor-to-window bindings while the GUI can swap them.
+    std::shared_mutex             monitorRoutingMutex;
+    MidiLcdWindow                 *midiLcd      = nullptr;
+    class PcCardMenu              *pcCardMenu   = nullptr;
 
     bool hasKanaLock();
     void refreshMidiOutMenu();
     void switchMidiOut(int device, int port = -1);
+    void showMidiLcd(bool show);
     void updateShortcuts();
+    void updateMenuKeyboardState();
     void updatePowerOffAction();
     void refreshDisplayRatioActions();
+    void updateMainMonitorMenu();
+    void setMainWindowMonitor(int id, int closingId = -1);
+    void updateSecondaryInput(RendererStack *renderer);
+    /* Fullscreen puts each monitor window on the host screen of its number. */
+    QScreen *hostScreenForMonitor(int id) const;
+    void     updateSecondaryFullscreen();
+    void repaintPausedMonitor(RendererStack *renderer);
     bool isMainWindowOrRendererActive() const;
     void processKeyboardInput(bool down, uint32_t keycode);
 #ifdef Q_OS_MACOS
@@ -208,6 +234,9 @@ private:
     bool shownonce           = false;
     bool resizableonce       = false;
     bool vnc_enabled         = false;
+
+    /* -1 until the menu keyboard state has been initialized. */
+    int menu_keyboard_state = -1;
 
     /* Full screen ON and OFF signals */
     bool fs_on_signal  = false;

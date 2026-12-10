@@ -213,16 +213,32 @@ rage128_3d_reg_write(rage128_t *dev, uint32_t off, uint32_t val, uint32_t mask)
             MERGE(dev->t3d.sten_ref_mask);
             return 1;
         case RAGE128_PLANE_3D_MASK_C:
-            /* Kept apart from DP_WRITE_MASK. The guide says the value
-               "would be written into DP_WRITE_MASK" (RRG: PLANE_3D_MASK_C,
-               p. 3-260 / PDF 278), but the open-source drivers treat the
-               two as separate registers: linux r128 DRM r128_state.c
-               r128_emit_masks writes both, and Mesa r128 r128_state.c
-               r128UpdateMasks packs glColorMask in framebuffer format into
-               this register while r128DDInitState leaves DP_WRITE_MASK at
-               0xffffffff. Copying one into the other would let a packed
-               16 bpp 3D mask cut planes out of 2D drawing. */
+            /* The guide describes this mask as the value that "would be
+               written into DP_WRITE_MASK" (RRG: PLANE_3D_MASK_C, p. 3-260 /
+               PDF 278), so a write here also loads the 2D write mask. The
+               OpenGL drivers rely on it for a depth clear that keeps the
+               stencil: they set this register to 0x00ffffff, run a 2D
+               solid paint with DP_GUI_MASTER_CNTL GMC_WR_MSK_DIS clear
+               over the 32-bit depth buffer, whose top byte holds the
+               stencil, and then restore it (RE: atioglaa.dll @69005280;
+               the Windows 98 OpenGL driver sends the same sequence in
+               captured traffic).
+
+               The link runs one way only, which is modeled: a write to
+               DP_WRITE_MASK leaves this register alone. The Windows 98
+               Direct3D driver's clear sets DP_WRITE_MASK to the depth or
+               stencil planes and draws later triangles without restoring
+               it, while its plane-mask render state goes only to this
+               register (RE: ati3draa.dll @b00e7f40); one shared mask would
+               drop every color write after a stencil-only clear. linux
+               r128 DRM r128_state.c r128_emit_masks writes DP_WRITE_MASK
+               and then this register, so the 2D engine ends up with the
+               3D value; Mesa r128 r128_state.c r128UpdateMasks packs it
+               in framebuffer format, all planes on being 0x0000ffff at
+               16 bpp, and a 16 bpp 2D operation reads only the low two
+               bytes of DP_WRITE_MASK. */
             MERGE(dev->t3d.plane_3d_mask);
+            MERGE(dev->dp_write_mask);
             return 1;
 
         /* The _C aliases of 2D datapath registers. DST_PITCH_OFFSET_C,
@@ -408,8 +424,8 @@ r3d_decode_vertex(uint32_t fmt, const uint32_t *d, r3d_vtx_t *v)
 }
 
 /* Mark the VRAM pages of [addr, addr + len) changed for the display.
-   Runs on the raster workers, the GPU span capture's partitions and the
-   CCE thread without a lock: every writer stores the same value, and the
+   Runs on the raster workers and the CCE thread without a lock: every
+   writer stores the same value, and the
    only read-modify-write from another thread (the decrement in
    svga_poll) can at worst lose one mark until the page is written again.
    The stores are relaxed atomics, plain byte stores on every host, so
@@ -668,9 +684,14 @@ rage128_test_tex_wrap(int c, int n, uint32_t mode, int next)
 
 /* Dimensions of the mip level in offset slot `slot`. The largest level
    sits at R3D_TOPSLOT(tsp) and each slot below halves both dimensions,
-   down to 1. Each level's pitch is its own width: the documents give
-   TEX_PITCH only for the largest map and say nothing about the pitch of
-   the smaller ones, so this is modeled. */
+   down to 1. Each level's pitch is its own width. The documents give
+   TEX_PITCH only for the largest map, but Mesa's driver stores every
+   level packed at its own width times height, starts each level on a
+   32-byte boundary and records a separate offset for each one (Mesa
+   r128_texstate.c r128SetTexImages), so the driver relies on the chip
+   reading each level at its own width. That driver does not show whether
+   a level narrower than 8 texels is read with a wider pitch; the model
+   uses its own width there too. */
 static void
 r3d_level_dims(uint32_t tsp, int slot, uint32_t *lw, uint32_t *lh)
 {
@@ -1995,16 +2016,9 @@ rage128_texstage_run(void *tcv, float w0, float w1, float w2, float *col)
    block packs it. Exported because the JIT verify mode drives blocks
    through this same walk.
 
-   The walked range is the triangle's (scissored) bounding box, so most
-   pieces of a row hold no covered pixel. When the span is the GPU lane's
-   capture, the row's covered columns [cl, ch] are known up front from the
-   same exact integer edge clip the capture applies per piece, and the
-   walk uses them: a row with none returns at once; a piece wholly left
-   of cl is not called, since its capture would reject it with no
-   effect; and the walk stops after the piece holding ch, since no later
-   piece is called. The JIT blocks report the
-   range they wrote (after the depth and alpha tests), not coverage, so
-   for them the bounds stay the whole row. */
+   The GPU lane's capture and its count-only twin take the whole row in
+   one call on either layout: the GPU kernel applies the tile transform
+   per pixel, so the row is not split for them. */
 uint64_t
 rage128_3d_jit_row(r128_jit_tri_t *jt, r128_jit_span_fn jfn, int64_t e0, int64_t e1,
                    int64_t e2, int64_t zline, uint32_t drow, uint32_t zrow, int32_t py,
@@ -2013,14 +2027,10 @@ rage128_3d_jit_row(r128_jit_tri_t *jt, r128_jit_span_fn jfn, int64_t e0, int64_t
     int32_t xs  = jt->x0;
     int32_t xe  = jt->x1;
     int32_t rx0 = -1, rx1 = -1;
-    int32_t cl = xs, ch = xe; /* covered columns: whole row unless known */
 
-    if (!c_tld && !z_tld)
+    if ((!c_tld && !z_tld) || jfn == rage128_gpu_capture_span
+        || jfn == rage128_gpu_count_span)
         return jfn(jt, e0, e1, e2, zline, drow, zrow, py);
-
-    if (jfn == rage128_gpu_capture_span
-        && !rage128_gpu_capture_row_cover(jt, e0, e1, e2, py, &cl, &ch))
-        return ((uint64_t) (uint32_t) rx1 << 32) | (uint32_t) rx0;
 
     for (int32_t xa = xs; xa <= xe;) {
         int32_t  xb = xe;
@@ -2047,22 +2057,16 @@ rage128_3d_jit_row(r128_jit_tri_t *jt, r128_jit_span_fn jfn, int64_t e0, int64_t
             zb = zrow + r128_tile_x((uint32_t) xa * zbpp) - (uint32_t) xa * zbpp;
         }
 
-        if (xb >= cl) {
-            jt->x0 = xa;
-            jt->x1 = xb;
-            r      = jfn(jt, e0 + k * jt->e0dxi, e1 + k * jt->e1dxi, e2 + k * jt->e2dxi,
-                         zline + k * jt->dzx, cb, zb, py);
-            jr0    = (int32_t) (uint32_t) r;
-            if (jr0 >= 0) {
-                if (rx0 < 0)
-                    rx0 = jr0;
-                rx1 = (int32_t) (uint32_t) (r >> 32);
-            }
+        jt->x0 = xa;
+        jt->x1 = xb;
+        r      = jfn(jt, e0 + k * jt->e0dxi, e1 + k * jt->e1dxi, e2 + k * jt->e2dxi,
+                     zline + k * jt->dzx, cb, zb, py);
+        jr0    = (int32_t) (uint32_t) r;
+        if (jr0 >= 0) {
+            if (rx0 < 0)
+                rx0 = jr0;
+            rx1 = (int32_t) (uint32_t) (r >> 32);
         }
-        /* nothing past the piece holding the last covered column is
-           called */
-        if (xb >= ch)
-            break;
         xa = xb + 1;
     }
     jt->x0 = xs;
@@ -2305,9 +2309,10 @@ r3d_setup(rage128_t *dev, const rage128_raster_state_t *rs,
     int                         tex_en = ds->tex_en;
     int                         sec_en = ds->sec_en;
     /* Row bytes of the color and Z surfaces. For a tiled surface the
-       interpreter applies the tile transform per pixel, and the JIT and
-       GPU lanes take each row through the tile-column walk of
-       rage128_3d_jit_row. */
+       interpreter applies the tile transform per pixel, the JIT lane
+       takes each row through the tile-column walk of rage128_3d_jit_row,
+       and the GPU capture takes the row whole, its kernel applying the
+       transform per pixel. */
     uint32_t cpb = rs->dst_pitch * (uint32_t) ds->bpp;
     uint32_t zpb = zrowpx * (uint32_t) ds->zbpp;
     /* Where Z is read and written, chosen once per draw. A staged Z
@@ -2858,8 +2863,6 @@ r3d_raster(rage128_t *dev, const rage128_raster_state_t *rs, int thr_id, int thr
 
     if (!r3d_setup(dev, rs, a, b, c, jfn, ln, &st, &tctx, &jt))
         return;
-    if (jfn == rage128_gpu_capture_span)
-        rage128_gpu_capture_begin(dev, &tctx, &jt, thr_id);
     {
         /* the loop's locals, copied from the setup */
         uint32_t dst_dt   = st.dst_dt;
@@ -3506,13 +3509,13 @@ r3d_fetch_vertex_cached(rage128_t *dev, uint32_t base, uint32_t stride,
    draw about to be staged. The arena grows only at a batch boundary: if
    the bytes do not fit, the pending batch is flushed first, and only
    then is the arena reallocated. (In parallel mode the flush joins the
-   workers and sets used back to zero; serial CPU mode already reset it in
-   rage128_raster_state_capture; the GPU lane allocates upward across
-   draws, so a wrap retires its queued segments here before the offsets
-   are reused.) So a realloc never moves the arena while a worker or a
-   segment holds a pointer into it, and the reset never overwrites a
-   level of the current draw, because this runs before any of them is
-   staged. Submit thread only. */
+   workers and sets used back to zero; in the serial CPU lanes it empties
+   the arena, with the levels kept for the batch; the GPU lane allocates
+   upward across draws, so a wrap retires its queued segments here before
+   the offsets are reused.) So a realloc never moves the arena while a
+   worker or a segment holds a pointer into it, and the reset never
+   overwrites a level of the current draw, because this runs before any
+   of them is staged. Submit thread only. */
 static int r3d_stage_keep_live(struct rage128_tex_stage *ts, uint32_t total);
 
 static void
@@ -3525,7 +3528,7 @@ r3d_stage_reserve(rage128_t *dev, uint32_t total)
 
     if (ts->used)
         ts->n_rec_wrap++;      /* forced by a full arena: count it as a wrap */
-    rage128_raster_flush(dev); /* parallel: render and recycle; serial: no-op */
+    rage128_raster_flush(dev); /* parallel: render and recycle; serial: recycle */
 
     /* GPU lane: the flush above reclaims only an idle arena. When the
        arena really wraps, the queued segments must retire before the
@@ -3716,14 +3719,232 @@ r3d_stage_keep_live(struct rage128_tex_stage *ts, uint32_t total)
     return 1;
 }
 
+/* The levels the CPU lanes keep for a batch (rage128_t tex_stage
+   keep_lo). These helpers and r3d_keep_reached run on the submit thread.
+
+   r3d_keep_stored: has a store from outside the 3D engine landed under
+   the kept range since the capture last looked? keep_any is tested
+   first, so a capture pays one load while nothing stores. On a hit the
+   marks under the range are cleared: the caller drops every kept level,
+   and a mark left set between two levels would drop them again on every
+   later capture. */
+static int
+r3d_keep_stored(struct rage128_tex_stage *ts)
+{
+    uint32_t g0  = ts->keep_lo >> R128_TEX_KEEP_SHIFT;
+    uint32_t g1  = (ts->keep_hi - 1u) >> R128_TEX_KEEP_SHIFT;
+    int      hit;
+
+    if (!atomic_load_explicit(&ts->keep_any, memory_order_acquire))
+        return 0;
+    atomic_store_explicit(&ts->keep_any, 0, memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
+    hit = atomic_exchange_explicit(&ts->keep_all, 0, memory_order_acq_rel);
+    for (uint32_t g = g0; g <= g1 && !hit; g++)
+        hit = atomic_load_explicit(&ts->keep_pg[g], memory_order_acquire);
+    if (hit)
+        for (uint32_t g = g0; g <= g1; g++)
+            atomic_store_explicit(&ts->keep_pg[g], 0, memory_order_relaxed);
+    return hit;
+}
+
+/* A store mark of 64 KB piece g was found set while the marks of a level
+   about to be copied were being cleared. The mark is shared by every
+   kept level with source bytes in the piece, and the copy about to be
+   made refreshes only its own level, so each of those levels stops being
+   kept here. In the serial lanes it still serves the draw being
+   captured if that draw staged it, and is staged again by the next draw
+   that binds it; in the parallel lane no later lookup finds it, and the
+   draws already queued keep its arena bytes. The kept range is left as
+   it is; it only has to cover the kept levels. */
+static void
+r3d_keep_end_piece(struct rage128_tex_stage *ts, uint32_t g)
+{
+    uint32_t lo = g << R128_TEX_KEEP_SHIFT;
+    uint32_t hi = lo + (1u << R128_TEX_KEEP_SHIFT);
+
+    r128_texcache_lock(ts);
+    for (uint32_t i = 0; i < ts->pde_count; i++)
+        if (ts->pde[i].keep && ts->pde[i].src_lo < hi && ts->pde[i].src_hi > lo)
+            ts->pde[i].keep = 0;
+    r128_texcache_unlock(ts);
+}
+
+/* Start a serial CPU draw's staging. The kept levels stay unless the
+   draw before this one rendered into their source (keep_redo) or a store
+   landed in it; the other per-batch entries, levels in AGP memory, last
+   one draw and are removed here. With nothing kept the arena is empty
+   again, which bounds it for a batch that keeps no level. */
+static void
+r3d_keep_begin(rage128_t *dev)
+{
+    struct rage128_tex_stage *ts   = &dev->tex_stage;
+    uint32_t                  n    = 0;
+    int                       drop = ts->keep_redo;
+
+    ts->keep_redo = 0;
+    if (!drop && ts->keep_hi != ts->keep_lo)
+        drop = r3d_keep_stored(ts);
+    r128_texcache_lock(ts);
+    if (!drop)
+        for (uint32_t i = 0; i < ts->pde_count; i++)
+            if (ts->pde[i].keep)
+                ts->pde[n++] = ts->pde[i];
+    ts->pde_count = n;
+    if (!n) {
+        if (ts->used)
+            ts->n_rec_draw++;
+        ts->used = 0;
+        r128_texcache_reset_locked(ts);
+        ts->src_lo = 0;
+        ts->src_hi = 0;
+    }
+    r128_texcache_unlock(ts);
+}
+
+/* Start a parallel CPU draw's staging. Draws queued earlier in the batch
+   still read their levels from the arena, so nothing in it is released
+   here. When a store from outside the 3D engine has landed under the
+   source range of the batch's levels in local memory, the whole
+   per-batch table ends, the way the enqueue-path flush ends it: the
+   entry count returns to zero and gen moves on, so this draw and the
+   later ones copy their levels again at fresh offsets while the queued
+   draws keep the copies they were captured with. A table already ended
+   by such a flush leaves only the range to empty. */
+static void
+r3d_par_begin(rage128_t *dev)
+{
+    struct rage128_tex_stage *ts = &dev->tex_stage;
+
+    if (ts->keep_hi == ts->keep_lo)
+        return;
+    if (ts->pde_count && !r3d_keep_stored(ts))
+        return;
+    r128_texcache_lock(ts);
+    if (ts->pde_count) {
+        ts->pde_count = 0;
+        ts->gen++;
+    }
+    ts->keep_lo = 0;
+    ts->keep_hi = 0;
+    r128_texcache_unlock(ts);
+}
+
+/* The store marks of the levels cached with a GPU backend (rage128_t
+   tex_stage cst_pg). These helpers run on the submit thread, under the
+   lock.
+
+   r3d_cst_touches: does a level whose source is [lo, hi), read through
+   vram_mask m, have a byte in the pages p0 to p1 of the marks? A source
+   that runs past the end of memory wraps to page 0, as the marks of a
+   store into it do. */
+static int
+r3d_cst_touches(uint32_t m, uint32_t lo, uint32_t hi, uint32_t p0, uint32_t p1)
+{
+    uint32_t a = (lo & m) >> R128_TEX_CST_SHIFT;
+    uint32_t b = ((hi - 1u) & m) >> R128_TEX_CST_SHIFT;
+
+    if (hi - lo > m)
+        return 1;
+    return a <= b ? a <= p1 && b >= p0 : p0 <= b || p1 >= a;
+}
+
+/* r3d_cst_set: has a store been reported under the source [lo, hi) of a
+   cached level since its marks were last taken? */
+static int
+r3d_cst_set(rage128_t *dev, uint32_t lo, uint32_t hi)
+{
+    struct rage128_tex_stage *ts = &dev->tex_stage;
+    uint32_t                  m  = dev->vram_mask;
+
+    if (atomic_load_explicit(&ts->cst_all, memory_order_acquire))
+        return 1;
+    if (hi - lo > m) {
+        lo = 0;
+        hi = m + 1u;
+    }
+    for (uint64_t a = lo & ~((1u << R128_TEX_CST_SHIFT) - 1u); a < hi;
+         a += 1u << R128_TEX_CST_SHIFT) {
+        if (atomic_load_explicit(&ts->cst_pg[((uint32_t) a & m) >> R128_TEX_CST_SHIFT],
+                                 memory_order_acquire))
+            return 1;
+    }
+    return 0;
+}
+
+/* r3d_cst_end: end every cached level with a source byte in the pages
+   p0 to p1, the way a store into it ends it. The combined source range
+   and the page bits keep covering the ended levels, which both allow. */
+static void
+r3d_cst_end(struct rage128_tex_stage *ts, uint32_t m, uint32_t p0, uint32_t p1)
+{
+    for (uint32_t i = 0; i < ts->ent_count; i++)
+        if (!ts->ent[i].dead && ts->ent[i].gen == ts->tgen
+            && r3d_cst_touches(m, ts->ent[i].src_lo, ts->ent[i].src_hi, p0, p1)) {
+            ts->ent[i].dead = 1;
+            ts->ent_dead++;
+        }
+}
+
+/* r3d_cst_take: clear the marks under the source [lo, hi) of a level
+   that is about to be copied, so a mark found later means a store the
+   copy may lack. A mark that is set may stand for a store into another
+   cached level with bytes in the same page, and a lookup of that level
+   could not tell once the mark is gone, so every cached level
+   under a mark taken here ends with it (consecutive set pages are ended
+   in one pass over the table); cst_all taken ends every cached level.
+   The exchange reads the writer's release store, which follows the
+   writer's bytes, so the copy that comes after it reads those bytes. The
+   fence states the same order for the plain loads of the copy on every
+   host: all the exchanges are complete before the first byte is read. */
+static void
+r3d_cst_take(rage128_t *dev, uint32_t lo, uint32_t hi)
+{
+    struct rage128_tex_stage *ts  = &dev->tex_stage;
+    uint32_t                  m   = dev->vram_mask;
+    uint32_t                  r0  = 0;
+    uint32_t                  r1  = 0;
+    int                       run = 0;
+
+    if (atomic_exchange_explicit(&ts->cst_all, 0, memory_order_acq_rel))
+        r3d_cst_end(ts, m, 0, m >> R128_TEX_CST_SHIFT);
+    if (hi - lo > m) {
+        lo = 0;
+        hi = m + 1u;
+    }
+    for (uint64_t a = lo & ~((1u << R128_TEX_CST_SHIFT) - 1u); a < hi;
+         a += 1u << R128_TEX_CST_SHIFT) {
+        uint32_t p = ((uint32_t) a & m) >> R128_TEX_CST_SHIFT;
+
+        if (!atomic_exchange_explicit(&ts->cst_pg[p], 0, memory_order_acq_rel))
+            continue;
+        if (run && p == r1 + 1u) {
+            r1 = p;
+            continue;
+        }
+        if (run)
+            r3d_cst_end(ts, m, r0, r1);
+        run = 1;
+        r0  = p;
+        r1  = p;
+    }
+    if (run)
+        r3d_cst_end(ts, m, r0, r1);
+    atomic_thread_fence(memory_order_seq_cst);
+}
+
 /* Stage the mip level at card address vm, len bytes, and return its byte
    offset in the arena, or R128_TEX_STAGE_NONE when there is no room (see
    r3d_stage_textures for what the caller then does). A failed read still
    stages, with the bus master-abort value. r3d_stage_reserve has already
-   made room, so this never grows the arena. Submit thread only. */
+   made room, so this never grows the arena. cacheable selects the GPU
+   backend's table of levels cached across draws; keep marks a per-batch
+   entry whose source the store marks watch (a level wholly in local
+   memory, in the CPU lanes); par is the parallel CPU lane, where a
+   per-batch entry serves the whole batch. Submit thread only. */
 static uint32_t
 r3d_stage_level(rage128_t *dev, uint32_t key, uint32_t vm, uint32_t len,
-                uint32_t tbpp, uint32_t tiled_pb, int cacheable)
+                uint32_t tbpp, uint32_t tiled_pb, int cacheable, int keep, int par)
 {
     struct rage128_tex_stage *ts = &dev->tex_stage;
     uint32_t                  off;
@@ -3731,24 +3952,34 @@ r3d_stage_level(rage128_t *dev, uint32_t key, uint32_t vm, uint32_t len,
     uint32_t                  slo  = 0;
     uint32_t                  shi  = 0;
     int                       live = 0;
+    int                       prev = -1;
 
     /* key is the raw offset register value. Its tile-mode bits [31:30]
        tell a detiled staging from a linear one at the same address, so
        the two never share an entry; tiled_pb completes the key, because
        two shapes of the same byte length detile to different layouts.
-       Per-batch entries are checked against gen and last one batch;
+       Per-batch entries are checked against gen and last one batch,
+       or are kept and last until r3d_keep_begin drops them. In the
+       parallel lane a watched entry also has to be still marked keep,
+       which a store mark found set takes away (r3d_keep_end_piece), and
+       an entry that is not watched is only a candidate: its level is
+       read again below and compared with it;
        cached entries are checked against the cache generation and last
        until a store lands in their own source bytes or the arena is
-       reset. A key is always cacheable or always not (the address decides
-       it), so each kind is looked up in its own table. The lookup runs
-       under the lock because a store on the CPU thread can end an entry
-       at any time. */
+       reset; one with a store mark set under its source is not returned,
+       because the store that set the mark may have come after the level
+       was copied (rage128_t tex_stage cst_pg), and the level is copied
+       again below. A key is always cacheable or always not (the address
+       decides it), so each kind is looked up in its own table. The lookup
+       runs under the lock because a store on the CPU thread can end an
+       entry at any time. */
     r128_texcache_lock(ts);
     tg = ts->tgen;
     if (cacheable) {
         int i = r3d_tex_idx_find(ts, key, len, tbpp, tiled_pb);
 
-        if (i >= 0 && ts->ent[i].gen == tg && !ts->ent[i].dead) {
+        if (i >= 0 && ts->ent[i].gen == tg && !ts->ent[i].dead
+            && !r3d_cst_set(dev, ts->ent[i].src_lo, ts->ent[i].src_hi)) {
             ts->n_hit++;
             ts->ent[i].used_lap = ts->lap;
             off = ts->ent[i].arena_off;
@@ -3756,13 +3987,21 @@ r3d_stage_level(rage128_t *dev, uint32_t key, uint32_t vm, uint32_t len,
             return off;
         }
     } else
-        for (uint32_t i = 0; i < ts->pde_count; i++)
-            if (ts->pde[i].gen == ts->gen
-                && r3d_tex_ent_is(&ts->pde[i], key, len, tbpp, tiled_pb)) {
-                off = ts->pde[i].arena_off;
-                r128_texcache_unlock(ts);
-                return off;
+        for (uint32_t i = 0; i < ts->pde_count; i++) {
+            const struct rage128_tex_ent *e = &ts->pde[i];
+
+            if (!(par ? e->gen == ts->gen && (!keep || e->keep)
+                      : e->gen == ts->gen || (keep && e->keep))
+                || !r3d_tex_ent_is(e, key, len, tbpp, tiled_pb))
+                continue;
+            if (par && !keep) {
+                prev = (int) i;
+                break;
             }
+            off = e->arena_off;
+            r128_texcache_unlock(ts);
+            return off;
+        }
 
     /* Place levels on 16-byte boundaries: the GPU kernel reads the arena
        as 16-bit and 32-bit word arrays and needs aligned level bases
@@ -3798,8 +4037,41 @@ r3d_stage_level(rage128_t *dev, uint32_t key, uint32_t vm, uint32_t len,
             if (shi > ts->src_hi)
                 ts->src_hi = shi;
         }
+        /* Take the level's store marks before its bytes are read. An
+           entry of this level that the lookup above passed over for a
+           set mark ends here with the mark. */
+        r3d_cst_take(dev, slo, shi);
     }
     r128_texcache_unlock(ts);
+
+    if (keep) {
+        /* A level about to be kept: clear the store marks of its source
+           before copying it, so a mark found later means a store the copy
+           may lack. The fence puts the cleared marks ahead of the copy's
+           reads: a store whose mark this clear erased has its bytes in
+           memory by then. A mark that was set may also stand for a store
+           into another kept level of the same 64 KB piece, made since the
+           capture last looked, so the exchange reports it and those
+           levels end (r3d_keep_end_piece); no mark is erased without
+           that. The first kept level of a batch also clears the two
+           summary flags, which stores made while nothing was kept have
+           left set; with nothing kept, nothing depends on them. */
+        slo = vm;
+        shi = vm + r3d_level_bytes_tiled(tiled_pb, len / tiled_pb);
+        if (ts->pde_count >= R128_TEX_BATCH_ENTS)
+            keep = 0; /* no entry to record it in: staged for this draw only */
+        else {
+            if (ts->keep_hi == ts->keep_lo) {
+                atomic_store_explicit(&ts->keep_all, 0, memory_order_relaxed);
+                atomic_store_explicit(&ts->keep_any, 0, memory_order_relaxed);
+            }
+            for (uint32_t g = slo >> R128_TEX_KEEP_SHIFT;
+                 g <= (shi - 1u) >> R128_TEX_KEEP_SHIFT; g++)
+                if (atomic_exchange_explicit(&ts->keep_pg[g], 0, memory_order_acq_rel))
+                    r3d_keep_end_piece(ts, g);
+            atomic_thread_fence(memory_order_seq_cst);
+        }
+    }
 
     if (tiled_pb) {
         /* Tiled level: gather its detiled linear image, so every lane
@@ -3813,9 +4085,30 @@ r3d_stage_level(rage128_t *dev, uint32_t key, uint32_t vm, uint32_t len,
            ones) rather than reading local memory: a failed bus
            transaction does not turn into a frame buffer access. */
         memset(ts->arena + off, 0xff, len);
+    if (prev >= 0) {
+        /* Parallel lane, a level the store marks cannot watch (any byte
+           in AGP memory, or read through the end of installed memory):
+           the device sees neither a store into AGP memory nor a changed
+           translation, so the level was read again for this draw. Equal
+           to the copy an earlier draw of the batch staged: that copy
+           serves this draw too and the bytes just read are given back,
+           so a batch that binds one unchanged level many times holds one
+           copy of it. Different: the new copy stays, the entry points at
+           it for the draws that follow, and the earlier draws keep the
+           old one. */
+        uint32_t old = ts->pde[prev].arena_off;
+
+        if (!memcmp(ts->arena + old, ts->arena + off, len))
+            return old;
+        r128_texcache_lock(ts);
+        ts->pde[prev].arena_off = off;
+        r128_texcache_unlock(ts);
+    }
     ts->used = off + len;
     if (ts->used > ts->peak_used)
         ts->peak_used = ts->used;
+    if (prev >= 0)
+        return off;
 
     r128_texcache_lock(ts);
     if (cacheable) {
@@ -3836,6 +4129,20 @@ r3d_stage_level(rage128_t *dev, uint32_t key, uint32_t vm, uint32_t len,
             e->tiled_pb  = tiled_pb;
             e->arena_off = off;
             e->gen       = ts->gen;
+            if (keep) {
+                e->keep   = 1;
+                e->src_lo = slo;
+                e->src_hi = shi;
+                if (ts->keep_hi == ts->keep_lo) {
+                    ts->keep_lo = slo;
+                    ts->keep_hi = shi;
+                } else {
+                    if (slo < ts->keep_lo)
+                        ts->keep_lo = slo;
+                    if (shi > ts->keep_hi)
+                        ts->keep_hi = shi;
+                }
+            }
         }
     } else if (live) {
         if (ts->ent_count == R128_TEX_CACHE_ENTS && ts->ent_dead)
@@ -3943,6 +4250,7 @@ r3d_stage_textures(rage128_t *dev, rage128_raster_state_t *rs)
 {
     uint32_t        total = 0;
     r3d_stage_lvl_t l;
+    int             par   = !dev->gpu && rage128_raster_nthreads(dev) > 1;
 
     for (int st = 0; st < 2; st++) {
         uint32_t *stage = st ? rs->sec_stage_off : rs->prim_stage_off;
@@ -3954,8 +4262,41 @@ r3d_stage_textures(rage128_t *dev, rage128_raster_state_t *rs)
         if (!r3d_stage_slots(rs, st, &tsp, &top, &cntl))
             continue;
         for (int s = 0; s <= top; s++)
-            if (r3d_stage_level_plan(rs, st, tsp, cntl, s, &l))
+            if (r3d_stage_level_plan(rs, st, tsp, cntl, s, &l)) {
                 total += (l.llen + 15u) & ~15u; /* r3d_stage_level aligns to 16 */
+                /* GPU lane: the level's source may still be the target of
+                   earlier draws queued on the GPU. Their stores must be in
+                   VRAM before the copy below, or this draw would sample
+                   bytes older than the interpreter's. Waiting here, before
+                   the arena is reserved, keeps the wait from landing
+                   between two levels of one draw. The wait covers the
+                   bytes the copy reads from VRAM. A tiled level that
+                   starts in local memory is gathered run by run, and
+                   each run is cut at the 32 MB line, past which it
+                   reads AGP memory (r128_card_copy_tiled); so a level
+                   that crosses the line waits for its local part. A
+                   linear level with any byte in AGP memory is read
+                   whole over the bus and waits for nothing. A local
+                   level is read through the VRAM mask, so a source past
+                   the end of installed memory continues at its start. */
+                if (dev->gpu && !r128_card_is_agp(l.vm) && (l.tcov || !l.is_agp)) {
+                    uint64_t n   = l.tcov ? r3d_level_bytes_tiled(l.pb, l.llh) : l.llen;
+                    uint64_t loc = R128_CARD_AGP_HALF - (l.vm & (R128_CARD_AGP_HALF - 1u));
+                    uint64_t sz  = (uint64_t) dev->vram_mask + 1u;
+                    uint32_t lo  = l.vm & dev->vram_mask;
+
+                    if (n > loc)
+                        n = loc;
+                    if (n > sz)
+                        n = sz;
+                    if (lo + n <= sz)
+                        rage128_gpu_stage_read_barrier(dev, lo, (uint32_t) n);
+                    else {
+                        rage128_gpu_stage_read_barrier(dev, lo, (uint32_t) (sz - lo));
+                        rage128_gpu_stage_read_barrier(dev, 0, (uint32_t) (lo + n - sz));
+                    }
+                }
+            }
     }
 
     if (!total)
@@ -3978,11 +4319,21 @@ r3d_stage_textures(rage128_t *dev, rage128_raster_state_t *rs)
                levels in local memory may stay cached across draws:
                every write to local card memory goes through a device
                path that can invalidate the cache, and writes to AGP
-               memory do not. */
+               memory do not. The CPU lanes keep such a level for the
+               batch, watched by the store marks, when its source also
+               lies inside the installed memory, so that no byte of it
+               is read through the vram_mask wrap. A level with any byte
+               in AGP memory is read from the bus for every draw in
+               every lane; the parallel lane then keeps one copy of it
+               for as long as the bytes read stay the same. */
             stage[s] = r3d_stage_level(dev, l.raw, l.vm,
                                        l.tcov ? l.pb * l.llh : l.llen, tbpp,
                                        l.tcov ? l.pb : 0u,
-                                       !l.is_agp && dev->gpu != NULL);
+                                       !l.is_agp && dev->gpu != NULL,
+                                       !dev->gpu && !l.is_agp && l.tcov
+                                           && (uint64_t) l.vm + l.llen
+                                                  <= (uint64_t) dev->vram_mask + 1u,
+                                       par);
             if (stage[s] == R128_TEX_STAGE_NONE && l.is_agp)
                 rs->stage_dead = 1; /* no room: an AGP level must never be
                                        read from local VRAM, so the draw is
@@ -3996,7 +4347,7 @@ r3d_stage_textures(rage128_t *dev, rage128_raster_state_t *rs)
 /* Write a staged Z or color buffer (in AGP memory) back to guest memory;
    thin wrappers over the span-stage code. Submit thread only, and only
    at the two points where the arenas are known to be idle: the flush
-   barrier (all workers joined) and the serial per-draw recycle in
+   barrier (all workers joined) and the start of a serial draw's
    rage128_raster_state_capture. Calling one twice is harmless. */
 void
 rage128_z_stage_writeback(rage128_t *dev)
@@ -4023,10 +4374,13 @@ rage128_c_stage_writeback(rage128_t *dev)
    with a wide-open scissor (8191, 8191) a local surface's extent would
    otherwise cross into the AGP half, the surface would be staged as
    AGP, and the write-back of its tail would land on the guest's ring
-   buffer and indirect buffers. */
+   buffer and indirect buffers. *clamped tells whether the clamp cut the
+   extent: a local surface the scissor carries past the end of its half
+   then also writes, through vram_mask, from the bottom of memory up. */
 static uint32_t
 r3d_stage_extent(const rage128_raster_state_t *rs,
-                 uint32_t vm, uint32_t rowpx, uint32_t bpp, int tiled)
+                 uint32_t vm, uint32_t rowpx, uint32_t bpp, int tiled,
+                 int *clamped)
 {
     /* signed bounds; a negative one draws nothing, and row 0 covers it */
     int      sx1s = rage128_sx14(rs->sc_bottom_right);
@@ -4041,8 +4395,9 @@ r3d_stage_extent(const rage128_raster_state_t *rs,
         : ((uint64_t) sy1 * rowpx + sx1 + 1u) * bpp;
     uint64_t room   = R128_CARD_AGP_HALF - (vm & (R128_CARD_AGP_HALF - 1u));
 
-    extent = (extent + 3u) & ~3ull;
-    if (extent > room)
+    extent   = (extent + 3u) & ~3ull;
+    *clamped = extent > room;
+    if (*clamped)
         extent = room;
     return (uint32_t) extent;
 }
@@ -4059,8 +4414,8 @@ r3d_stage_extent(const rage128_raster_state_t *rs,
 
    Tiling alone does not stage a surface. A tiled surface in local
    memory is addressed in place through the tile transform: by the
-   interpreter per access, and by the JIT and GPU lanes walking each row
-   in tile-column pieces. A linear copy would be a second live copy of
+   interpreter and the GPU kernel per access, and by the JIT lane walking
+   each row in tile-column pieces. A linear copy would be a second live copy of
    VRAM that every other engine would have to keep coherent, which costs
    far more than the addressing. A tiled surface in AGP memory is still
    staged, and its copy is made detiled. (Texture levels follow a
@@ -4069,6 +4424,7 @@ typedef struct r3d_surf_plan_t {
     uint32_t vm;     /* surface base in card space                       */
     uint32_t rowb;   /* row bytes: the transform's pitch, tiled only     */
     uint32_t extent; /* bytes this draw's scissor reaches (r3d_stage_extent) */
+    int      wraps;  /* the scissor reaches past the end of the base's half */
     int      tiled;
     int      agp;
     int      stage; /* = agp: only AGP-resident surfaces are staged     */
@@ -4111,7 +4467,7 @@ r3d_plan_zbuffer(const rage128_raster_state_t *rs, r3d_surf_plan_t *p)
     p->vm     = rs->t3d.z_offset & R3D_OFFSET_MASK;
     p->rowb   = rowpx * zbpp;
     p->tiled  = r128_tiled_ok((rs->t3d.z_pitch >> 16) & 1u, p->rowb);
-    p->extent = r3d_stage_extent(rs, p->vm, rowpx, zbpp, p->tiled);
+    p->extent = r3d_stage_extent(rs, p->vm, rowpx, zbpp, p->tiled, &p->wraps);
     /* The extent is clamped to the base's half, so both ends always
        agree; testing the last byte too only guards against that clamp
        breaking. */
@@ -4131,10 +4487,39 @@ r3d_plan_cbuffer(const rage128_raster_state_t *rs, r3d_surf_plan_t *p)
     p->rowb   = rs->dst_pitch * rs->dst_bpp;
     p->tiled  = r128_tiled_ok(rs->dst_tiled, p->rowb);
     p->extent = r3d_stage_extent(rs, p->vm, rs->dst_pitch, rs->dst_bpp,
-                                 p->tiled);
+                                 p->tiled, &p->wraps);
     p->agp    = r128_card_is_agp(p->vm)
         || r128_card_is_agp(p->vm + p->extent - 1u);
     p->stage = p->agp;
+}
+
+/* Does the draw's local Z or color surface run past the end of
+   installed memory? Its addresses then wrap through the VRAM mask onto
+   the bottom of memory, so the surface can land anywhere. On a 32 MB
+   card installed memory ends where the base's half does, the extent is
+   clamped there, and only the clamp shows the wrap; on a 16 MB card the
+   extent runs past the end, or the base lies past it. */
+static int
+r3d_surf_wraps_local(const rage128_t *dev, const r3d_surf_plan_t *p)
+{
+    return p->extent && !p->agp
+        && (p->wraps || (uint64_t) p->vm + p->extent > (uint64_t) dev->vram_mask + 1u);
+}
+
+/* Does the draw's Z or color surface reach the source bytes of a kept
+   level? The draw renders after its levels are staged, so the caller
+   lets it use the copies and has the next capture drop them. A local
+   surface that wraps (r3d_surf_wraps_local) counts as reaching them. */
+static int
+r3d_keep_reached(const rage128_t *dev, const r3d_surf_plan_t *p)
+{
+    const struct rage128_tex_stage *ts = &dev->tex_stage;
+
+    if (r3d_surf_wraps_local(dev, p))
+        return 1;
+    if (!p->extent || p->agp)
+        return 0;
+    return p->vm < ts->keep_hi && p->vm + p->extent > ts->keep_lo;
 }
 
 /* Does this plan need a copy that the pending batch would make wrong?
@@ -4317,9 +4702,11 @@ r3d_draw_state_derive(rage128_raster_state_t *rs)
        framebuffer format (Mesa r128 r128_state.c r128UpdateMasks packs
        glColorMask per pixel depth, so all planes on is 0x0000ffff at
        16 bpp). It is applied to the packed pixel in r3d_dst_write, never
-       to the ARGB value. Whether DP_WRITE_MASK also masks 3D writes is
-       not documented (Mesa r128 and the DRM keep it all ones); the model
-       uses PLANE_3D_MASK_C only. */
+       to the ARGB value. DP_WRITE_MASK does not mask 3D writes: a
+       PLANE_3D_MASK_C write loads DP_WRITE_MASK, but a DP_WRITE_MASK
+       write leaves PLANE_3D_MASK_C alone (see the PLANE_3D_MASK_C case
+       in rage128_3d_reg_write), so a Direct3D clear that narrows
+       DP_WRITE_MASK does not mask the triangles drawn after it. */
     ds->wmask = rs->t3d.plane_3d_mask;
     /* TEX_CNTL_C DITHER_EN (bit 8); dithering matters only on the 16 bpp
        targets, which lose bits. Under table dither (SCALE_3D_CNTL
@@ -4406,9 +4793,9 @@ r3d_draw_state_derive(rage128_raster_state_t *rs)
        addressing of the Z and color surfaces. A surface staged detiled
        is a linear image in its arena, so the flag is dropped and every
        lane uses linear row addresses; only an unstaged tiled surface
-       goes through the transform (per pixel in the interpreter, by the
-       tile-column walk in the JIT and GPU lanes). The staging decision
-       was made before this decode. */
+       goes through the transform (per pixel in the interpreter and the
+       GPU kernel, by the tile-column walk in the JIT lane). The staging
+       decision was made before this decode. */
     ds->z_tiled = !rs->z_detiled
         && r128_tiled_ok((rs->t3d.z_pitch >> 16) & 1u,
                          ds->zrowpx * (uint32_t) ds->zbpp);
@@ -4664,9 +5051,9 @@ rage128_raster_state_capture(rage128_t *dev, rage128_raster_state_t *rs)
     uint32_t        tc;
     r3d_surf_plan_t zp, cp;
 
-    /* Serial mode never flushes, so the staging arena is recycled per
-       draw here (a serial draw is finished before the next capture).
-       Parallel mode recycles it in rage128_raster_flush instead. */
+    /* A serial draw is finished before the next capture, so the staging
+       arena can be recycled here, between two draws. Parallel mode
+       recycles it in rage128_raster_flush only. */
     if (rage128_raster_nthreads(dev) <= 1) {
         /* GPU lane: queued segments may still sample staged texels, so
            the arena keeps allocating upward across draws instead of
@@ -4675,15 +5062,11 @@ rage128_raster_state_capture(rage128_t *dev, rage128_raster_state_t *rs)
            The gen bump still ends every per-draw entry: no per-draw
            staged copy is reused by a later draw. */
         if (!dev->gpu) {
-            /* A serial CPU draw is finished by the time it returns. */
-            if (dev->tex_stage.used)
-                dev->tex_stage.n_rec_draw++;
-            dev->tex_stage.used = 0;
-            r128_texcache_lock(&dev->tex_stage);
-            r128_texcache_reset_locked(&dev->tex_stage);
-            dev->tex_stage.src_lo = 0;
-            dev->tex_stage.src_hi = 0;
-            r128_texcache_unlock(&dev->tex_stage);
+            /* CPU lanes: the levels kept for the batch stay, with the
+               arena bytes under them, and everything else staged for the
+               previous draw goes; a draw that finds nothing kept starts
+               with an empty arena. */
+            r3d_keep_begin(dev);
         } else {
             /* Keep the cached entries (a dead one stays until the table
                fills); drop the previous draw's per-batch entries. */
@@ -4700,7 +5083,8 @@ rage128_raster_state_capture(rage128_t *dev, rage128_raster_state_t *rs)
            rage128_raster_flush (a present, a 2D operation or a drain). */
         rage128_z_stage_writeback(dev);
         rage128_c_stage_writeback(dev);
-    }
+    } else if (!dev->gpu)
+        r3d_par_begin(dev); /* a store ends the batch's staged levels */
 
     dev->r3d_draw_seq++;
     rs->t3d        = dev->t3d;
@@ -4739,9 +5123,24 @@ rage128_raster_state_capture(rage128_t *dev, rage128_raster_state_t *rs)
             r128_texcache_dirty(dev, zp.vm, zp.extent);
         if (cp.extent)
             r128_texcache_dirty(dev, cp.vm, cp.extent);
+        /* A local surface whose scissor reaches past the end of
+           installed memory wraps through the VRAM mask onto the bottom
+           of memory, which the unmasked extent above does not cover. On
+           a 32 MB card the extent is clamped where memory ends, and only
+           the clamp shows the wrap. Its rows there can reach any cached
+           level, so every one ends, as the GPU lane widens the
+           surface's write range to all of memory. */
+        if (r3d_surf_wraps_local(dev, &zp) || r3d_surf_wraps_local(dev, &cp))
+            r128_texcache_dirty(dev, 0, dev->vram_mask + 1u);
     }
     r3d_stage_guard(dev, &zp, &cp); /* end the batch the old stages belong to */
     r3d_stage_textures(dev, rs);    /* mip levels in AGP memory, and tiled ones */
+    /* Serial CPU lanes: a draw that renders into the source bytes of a
+       kept level, its own levels included, ends them at the next capture.
+       No flush stands between a 3D draw and the draw after it. */
+    if (!dev->gpu && rage128_raster_nthreads(dev) <= 1
+        && (r3d_keep_reached(dev, &zp) || r3d_keep_reached(dev, &cp)))
+        dev->tex_stage.keep_redo = 1;
 
     rs->z_staged = r3d_stage_surface(dev, rs, &dev->z_stage, &zp,
                                      &rs->z_detiled);

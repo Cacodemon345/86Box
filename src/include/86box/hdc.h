@@ -87,6 +87,7 @@ extern const device_t ide_cmd648_ter_qua_device;                /* CMD PCI-648 (
 extern const device_t ide_cmd648_ter_qua_onboard_device;        /* CMD PCI-648 (Tertiary and quaternary channels, on-board) */
 extern const device_t ide_cmd649_ter_qua_device;                /* CMD PCI-649 (Tertiary and quaternary channels) */
 extern const device_t ide_hpt366_ter_qua_onboard_device;        /* HighPoint HPT366 (Tertiary and quaternary channels, on-board) */
+extern const device_t ide_hpt370_ter_qua_onboard_device;        /* HighPoint HPT370 (Tertiary and quaternary channels, on-board) */
 
 extern const device_t ide_pc87410_device;                       /* National Semiconductor PC87410 PCI */
 
@@ -114,6 +115,9 @@ extern const device_t ide_qua_pnp_device;
 
 extern const device_t mcide_device;
 
+extern const device_t ide_pc9821ap_device; /* NEC PC-9821Ap/Ap2 onboard IDE */
+extern const device_t ide_pc9801bx4_device; /* NEC PC-9801BX4/PC-9821Xe10 onboard IDE */
+
 extern const device_t xta_wdxt150_device;         /* xta_wdxt150 */
 extern const device_t xta_wdxt150_pc3086_device;  /* xta_wdxt150 (PC3086) */
 extern const device_t xta_hd20_device;            /* EuroPC internal */
@@ -137,6 +141,9 @@ extern int             hdc_has_config(int hdc);
 extern const device_t *hdc_get_device(int hdc);
 extern int             hdc_get_flags(int hdc);
 extern int             hdc_available(int hdc);
+#ifdef EMU_DEVICE_H
+extern int             hdc_plan(bus_owner_t *owner, int bus, int mach, const int hdc[]);
+#endif
 
 extern void            ps1_hdc_handler(void *priv, int set);
 

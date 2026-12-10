@@ -16,6 +16,7 @@
 #
 
 add_library(hdd OBJECT
+    fat_image.c
     hdd.c
     hdd_image.c
     hdd_table.c
@@ -43,11 +44,17 @@ add_library(hdd OBJECT
     hdc_ide_um8673f.c
     hdc_ide_w83769f.c
     hdd_audio.c
+    # NEC PC-9801-27 SASI & PC-98 onboard IDE interfaces
+    pc98_sasi.c
+    pc98_hdi_import.c
+    hdc_pc98_sasi.c
+    hdc_ide_pc9821ap.c
 )
 
 add_library(rdisk OBJECT rdisk.c)
 
 add_library(mo OBJECT mo.c)
+add_library(md OBJECT md.c)
 
 add_subdirectory(minivhd)
 target_link_libraries(86Box minivhd)

@@ -9,13 +9,16 @@
  *          Common storage devices module.
  *
  * Authors: Joakim L. Gilje <jgilje@jgilje.net>
+ *          Marcos Alves
  *
  *          Copyright 2021 Joakim L. Gilje
+ *          Copyright 2026 Marcos Alves
  */
 #include <algorithm>
 #include <cstdint>
 
 #include "qt_settings_completer.hpp"
+#include "qt_models_common.hpp"
 #include "qt_harddrive_common.hpp"
 
 extern "C" {
@@ -24,6 +27,7 @@ extern "C" {
 #include <86box/hdd.h>
 #include <86box/device.h>
 #include <86box/scsi.h>
+#include <86box/pcmcia.h>
 #include <86box/cdrom.h>
 #include <86box/scsi_device.h>
 #include <86box/scsi_tape.h>
@@ -51,80 +55,76 @@ void
 Harddrives::populateBuses(QAbstractItemModel *model)
 {
     model->removeRows(0, model->rowCount());
-    model->insertRows(0, 7);
 
-    model->setData(model->index(0, 0), "ST-506/ST-412 (MFM/RLL)");
-    model->setData(model->index(1, 0), "XTA");
-    model->setData(model->index(2, 0), "ESDI");
-    model->setData(model->index(3, 0), "IDE");
-    model->setData(model->index(4, 0), "ATAPI");
-    model->setData(model->index(5, 0), "SCSI");
-    model->setData(model->index(6, 0), "LPT");
-
-    model->setData(model->index(0, 0), HDD_BUS_MFM, Qt::UserRole);
-    model->setData(model->index(1, 0), HDD_BUS_XTA, Qt::UserRole);
-    model->setData(model->index(2, 0), HDD_BUS_ESDI, Qt::UserRole);
-    model->setData(model->index(3, 0), HDD_BUS_IDE, Qt::UserRole);
-    model->setData(model->index(4, 0), HDD_BUS_ATAPI, Qt::UserRole);
-    model->setData(model->index(5, 0), HDD_BUS_SCSI, Qt::UserRole);
-    model->setData(model->index(6, 0), HDD_BUS_LPT, Qt::UserRole);
+    Models::Batch rows(model);
+    rows.add("ST-506/ST-412 (MFM/RLL)", HDD_BUS_MFM);
+    rows.add("SASI", HDD_BUS_SASI);
+    rows.add("XTA", HDD_BUS_XTA);
+    rows.add("ESDI", HDD_BUS_ESDI);
+    rows.add("IDE", HDD_BUS_IDE);
+    rows.add("ATAPI", HDD_BUS_ATAPI);
+    rows.add("SCSI", HDD_BUS_SCSI);
+    rows.add("LPT", HDD_BUS_LPT);
 }
 
 void
 Harddrives::populateCDROMBuses(QAbstractItemModel *model)
 {
     model->removeRows(0, model->rowCount());
-    model->insertRows(0, 10);
 
-    model->setData(model->index(0, 0), QObject::tr("Disabled"));
-    model->setData(model->index(1, 0), "ATAPI");
-    model->setData(model->index(2, 0), "LPT");
-    model->setData(model->index(3, 0), "SCSI");
-    model->setData(model->index(4, 0), "Hitachi");
-    model->setData(model->index(5, 0), "Mitsumi");
-    model->setData(model->index(6, 0), "Panasonic/MKE");
-    model->setData(model->index(7, 0), "Philips CM-100/CM-153");
-    model->setData(model->index(8, 0), "Philips/LMS");
-    model->setData(model->index(9, 0), "Sony");
-
-    model->setData(model->index(0, 0), HDD_BUS_DISABLED, Qt::UserRole);
-    model->setData(model->index(1, 0), HDD_BUS_ATAPI, Qt::UserRole);
-    model->setData(model->index(2, 0), CDROM_BUS_LPT, Qt::UserRole);
-    model->setData(model->index(3, 0), HDD_BUS_SCSI, Qt::UserRole);
-    model->setData(model->index(4, 0), CDROM_BUS_HITACHI, Qt::UserRole);
-    model->setData(model->index(5, 0), CDROM_BUS_MITSUMI, Qt::UserRole);
-    model->setData(model->index(6, 0), CDROM_BUS_MKE, Qt::UserRole);
-    model->setData(model->index(7, 0), CDROM_BUS_CM100, Qt::UserRole);
-    model->setData(model->index(8, 0), CDROM_BUS_PHILIPS, Qt::UserRole);
-    model->setData(model->index(9, 0), CDROM_BUS_SONY, Qt::UserRole);
+    Models::Batch rows(model);
+    rows.add(QObject::tr("Disabled"), CDROM_BUS_DISABLED);
+    rows.add("ATAPI", CDROM_BUS_ATAPI);
+    rows.add("LPT", CDROM_BUS_LPT);
+    rows.add("SCSI", CDROM_BUS_SCSI);
+    rows.add("Hitachi", CDROM_BUS_HITACHI);
+    rows.add("Mitsumi", CDROM_BUS_MITSUMI);
+    rows.add("Panasonic/MKE", CDROM_BUS_MKE);
+    rows.add("Philips CM-100/CM-153", CDROM_BUS_CM100);
+    rows.add("Philips/LMS", CDROM_BUS_PHILIPS);
+    rows.add("Sony", CDROM_BUS_SONY);
 }
 
 void
 Harddrives::populateRemovableBuses(QAbstractItemModel *model)
 {
     model->removeRows(0, model->rowCount());
-    model->insertRows(0, 4);
 
-    model->setData(model->index(0, 0), QObject::tr("Disabled"));
-    model->setData(model->index(1, 0), "ATAPI");
-    model->setData(model->index(2, 0), "SCSI");
-    model->setData(model->index(3, 0), "LPT");
+    Models::Batch rows(model);
+    rows.add(QObject::tr("Disabled"), HDD_BUS_DISABLED);
+    rows.add("ATAPI", HDD_BUS_ATAPI);
+    rows.add("SCSI", HDD_BUS_SCSI);
+    rows.add("LPT", HDD_BUS_LPT);
+}
 
-    model->setData(model->index(0, 0), HDD_BUS_DISABLED, Qt::UserRole);
-    model->setData(model->index(1, 0), HDD_BUS_ATAPI, Qt::UserRole);
-    model->setData(model->index(2, 0), HDD_BUS_SCSI, Qt::UserRole);
-    model->setData(model->index(3, 0), HDD_BUS_LPT, Qt::UserRole);
+const char *
+Harddrives::scsiBusOwnerInternalName(int channel)
+{
+    if (channel < 0)
+        return nullptr;
+
+    bus_owner_t owners[SCSI_BUS_MAX];
+    const int   owned   = scsiPlan(owners);
+    const int   scsiBus = (channel >> 4) & 0x0f;
+
+    if ((scsiBus < owned) && (owners[scsiBus].device != nullptr))
+        return owners[scsiBus].device->internal_name;
+
+    return nullptr;
 }
 
 void
-Harddrives::populateSpeeds(QAbstractItemModel *model, SettingsCompleter *sc, int bus)
+Harddrives::populateSpeeds(QAbstractItemModel *model, SettingsCompleter *sc, int bus, int channel)
 {
-    int num_preset;
+    int         num_preset;
+    const char *ctrl = ((bus == HDD_BUS_SCSI) && (channel >= 0)) ? scsiBusOwnerInternalName(channel) : nullptr;
+    QList<int>  presets;
 
     sc->removeRows();
 
     switch (bus) {
         case HDD_BUS_MFM:
+        case HDD_BUS_SASI:
         case HDD_BUS_XTA:
         case HDD_BUS_ESDI:
         case HDD_BUS_IDE:
@@ -138,14 +138,20 @@ Harddrives::populateSpeeds(QAbstractItemModel *model, SettingsCompleter *sc, int
             num_preset = 1;
     }
 
-    model->removeRows(0, model->rowCount());
-    model->insertRows(0, num_preset);
-
     for (int i = 0; i < num_preset; i++) {
-        model->setData(model->index(i, 0), QObject::tr(hdd_preset_getname(i)));
-        model->setData(model->index(i, 0), i, Qt::UserRole);
+        if ((bus != HDD_BUS_SCSI) || hdd_preset_allowed_for_scsi_controller(i, ctrl))
+            presets.append(i);
+    }
 
-        sc->addDevice(nullptr, QObject::tr(hdd_preset_getname(i)));
+    model->removeRows(0, model->rowCount());
+    model->insertRows(0, presets.size());
+
+    for (int r = 0; r < presets.size(); r++) {
+        const int presetIdx = presets[r];
+        model->setData(model->index(r, 0), QObject::tr(hdd_preset_getname(presetIdx)));
+        model->setData(model->index(r, 0), presetIdx, Qt::UserRole);
+
+        sc->addDevice(nullptr, QObject::tr(hdd_preset_getname(presetIdx)));
     }
 }
 
@@ -178,18 +184,24 @@ Harddrives::populateBusChannels(QAbstractItemModel *model, int bus, SettingsBusT
     int            owned         = 0;
     const bool  is_ide  = (bus == HDD_BUS_IDE) || (bus == HDD_BUS_ATAPI);
     const bool  is_scsi = (bus == HDD_BUS_SCSI);
+    const bool  is_hdc  = (bus == HDD_BUS_MFM) || (bus == HDD_BUS_XTA) || (bus == HDD_BUS_ESDI);
     switch (bus) {
         case HDD_BUS_MFM:
+            owned   = hdcPlan(owners, bus);
             busRows = 2;
             busesToCheck.append(HDD_BUS_MFM);
             break;
-        case HDD_BUS_XTA:
+        case HDD_BUS_SASI:
+            owned   = hdcPlan(owners, bus);
             busRows = 2;
-            busesToCheck.append(HDD_BUS_XTA);
+            busesToCheck.append(HDD_BUS_SASI);
             break;
+        case HDD_BUS_XTA:
         case HDD_BUS_ESDI:
+            /* The one controller of the bus, to name on its channels. */
+            owned   = hdcPlan(owners, bus);
             busRows = 2;
-            busesToCheck.append(HDD_BUS_ESDI);
+            busesToCheck.append(bus);
             break;
         case HDD_BUS_IDE:
             owned   = idePlan(owners, conflicts, &conflictCount);
@@ -282,10 +294,14 @@ Harddrives::populateBusChannels(QAbstractItemModel *model, int bus, SettingsBusT
         auto idx = model->index(i, 0);
         if (bus == TAPE_BUS_LPT)
             model->setData(idx, QString("LPT%1").arg(i + 1));
+        else if (bus == HDD_BUS_SASI)
+            model->setData(idx, QString("Unit %1").arg(i));
         else if (is_ide)
             model->setData(idx, QString("%1:%2 %3").arg(i >> 1).arg(i & 1).arg(ownerName(i >> 1, owners, owned, conflicts, conflictCount)));
         else if (is_scsi)
             model->setData(idx, QString("%1:%2 %3").arg(i >> 4).arg(i & 15, 2, 10, QChar('0')).arg(ownerName(i >> 4, owners, owned)));
+        else if (is_hdc)
+            model->setData(idx, QString("%1:%2 %3").arg(i >> 1).arg(i & 1).arg(ownerName(i >> 1, owners, owned)));
         else
             model->setData(idx, QString("%1:%2").arg(i >> shifter).arg(i & orer, subChannelWidth, 10, QChar('0')));
         model->setData(idx, ((i >> shifter) << shifter) | (i & orer), Qt::UserRole);
@@ -325,15 +341,32 @@ Harddrives::BusChannelName(uint8_t bus, uint8_t channel)
         case HDD_BUS_DISABLED:
             busName = QString(QObject::tr("Disabled"));
             break;
-        case HDD_BUS_MFM:
-            busName = QString("MFM/RLL (%1:%2)").arg(channel >> 1).arg(channel & 1);
+        case HDD_BUS_MFM: {
+            bus_owner_t owner;
+            const int   owned = hdcPlan(&owner, bus);
+
+            busName = QString("MFM/RLL %1:%2 %3").arg(channel >> 1).arg(channel & 1)
+                          .arg(ownerName(channel >> 1, &owner, owned));
             break;
+        }
+        case HDD_BUS_SASI: {
+            bus_owner_t owner;
+            const int   owned = hdcPlan(&owner, bus);
+
+            busName = QString("SASI %1:%2 %3").arg(channel >> 1).arg(channel & 1)
+                          .arg(ownerName(channel >> 1, &owner, owned));
+            break;
+        }
         case HDD_BUS_XTA:
-            busName = QString("XTA (%1:%2)").arg(channel >> 1).arg(channel & 1);
+        case HDD_BUS_ESDI: {
+            bus_owner_t owner;
+            const int   owned = hdcPlan(&owner, bus);
+
+            busName = QString("%1 %2:%3 %4").arg((bus == HDD_BUS_XTA) ? "XTA" : "ESDI")
+                          .arg(channel >> 1).arg(channel & 1)
+                          .arg(ownerName(channel >> 1, &owner, owned));
             break;
-        case HDD_BUS_ESDI:
-            busName = QString("ESDI (%1:%2)").arg(channel >> 1).arg(channel & 1);
-            break;
+        }
         case HDD_BUS_IDE:
         case HDD_BUS_ATAPI: {
             bus_owner_t owners[IDE_BUS_MAX];
@@ -407,6 +440,26 @@ Harddrives::idePlan(bus_owner_t *owners, ide_conflict_t *conflicts, int *conflic
     return ide_plan(owners, mach, hdc, snd, conflicts, conflictCount);
 }
 
+/* The controller of an MFM/RLL, XTA or ESDI bus for what the settings hold
+   now, as for IDE. Returns 1 with one, else 0. */
+int
+Harddrives::hdcPlan(bus_owner_t *owner, int bus)
+{
+    int mach = machine;
+    int hdc[HDC_MAX];
+
+    for (int i = 0; i < HDC_MAX; i++)
+        hdc[i] = hdc_current[i];
+
+    if (Settings::settings != nullptr) {
+        mach = Settings::settings->currentMachine();
+        for (int i = 0; i < HDC_MAX; i++)
+            hdc[i] = Settings::settings->currentHdc(i);
+    }
+
+    return hdc_plan(owner, bus, mach, hdc);
+}
+
 /* The owner of each SCSI bus for what the settings hold now, as for IDE.
    Returns the number of buses taken. */
 int
@@ -417,6 +470,7 @@ Harddrives::scsiPlan(bus_owner_t *owners)
     int scsi[SCSI_CARD_MAX];
     int net[NET_CARD_MAX];
     int msd = usb_msd_type;
+    int pccard[PCMCIA_SOCKETS];
 
     for (int i = 0; i < SOUND_CARD_MAX; i++)
         snd[i] = sound_card_current[i];
@@ -424,6 +478,8 @@ Harddrives::scsiPlan(bus_owner_t *owners)
         scsi[i] = scsi_card_current[i];
     for (int i = 0; i < NET_CARD_MAX; i++)
         net[i] = net_cards_conf[i].device_num;
+    for (int s = 0; s < PCMCIA_SOCKETS; s++)
+        pccard[s] = pcmcia_enabled ? pcmcia_card_type[s] : 0;
 
     if (Settings::settings != nullptr) {
         mach = Settings::settings->currentMachine();
@@ -434,9 +490,11 @@ Harddrives::scsiPlan(bus_owner_t *owners)
         for (int i = 0; i < NET_CARD_MAX; i++)
             net[i] = Settings::settings->currentNetCard(i);
         msd = Settings::settings->currentUsbMsd();
+        for (int s = 0; s < PCMCIA_SOCKETS; s++)
+            pccard[s] = Settings::settings->currentPcmciaCard(s);
     }
 
-    return scsi_plan(owners, mach, snd, net, scsi, msd);
+    return scsi_plan(owners, mach, snd, net, scsi, msd, pccard);
 }
 
 /* A device's label: its short name, with "(Onboard)" for a chip on the

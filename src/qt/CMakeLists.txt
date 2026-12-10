@@ -168,6 +168,9 @@ add_library(ui STATIC
     qt_preferencesemulator.cpp
     qt_preferencesemulator.hpp
     qt_preferencesemulator.ui
+    qt_preferencessound.cpp
+    qt_preferencessound.hpp
+    qt_preferencessound.ui
     qt_preferencesinput.cpp
     qt_preferencesinput.hpp
     qt_preferencesinput.ui
@@ -196,6 +199,9 @@ add_library(ui STATIC
     qt_settingsnetwork.cpp
     qt_settingsnetwork.hpp
     qt_settingsnetwork.ui
+
+    qt_slirpforwardingdialog.cpp
+    qt_slirpforwardingdialog.hpp
     qt_settingsports.cpp
     qt_settingsports.hpp
     qt_settingsports.ui
@@ -214,6 +220,10 @@ add_library(ui STATIC
     qt_settingsotherperipherals.cpp
     qt_settingsotherperipherals.hpp
     qt_settingsotherperipherals.ui
+    qt_settingspcmcia.cpp
+    qt_settingspcmcia.hpp
+    qt_pccard_menu.cpp
+    qt_pccard_menu.hpp
     qt_settings_bus_tracking.cpp
     qt_settings_bus_tracking.hpp
     qt_settings_completer.cpp
@@ -230,6 +240,9 @@ add_library(ui STATIC
     qt_keybind.ui
     qt_singlekeyseqedit.cpp
     qt_singlekeyseqedit.hpp
+
+    qt_elidingcombobox.cpp
+    qt_elidingcombobox.hpp
 
     qt_filefield.cpp
     qt_filefield.hpp
@@ -256,10 +269,21 @@ add_library(ui STATIC
     qt_soundgain.cpp
     qt_soundgain.ui
 
+    qt_fmradiodialog.hpp
+    qt_fmradiodialog.cpp
+
+    qt_tvstationsdialog.hpp
+    qt_tvstationsdialog.cpp
+
+    qt_midilcd.hpp
+    qt_midilcd.cpp
+
     qt_styleoverride.cpp
     qt_styleoverride.hpp
     qt_util.hpp
     qt_util.cpp
+    qt_video_input.hpp
+    qt_video_input.cpp
 
     qt_unixmanagerfilter.cpp
     qt_unixmanagerfilter.hpp
@@ -267,9 +291,17 @@ add_library(ui STATIC
     qt_vulkanwindowrenderer.hpp
     qt_vulkanwindowrenderer.cpp
 
+    qt_pcidevicelist.hpp
+    qt_pcidevicelist.cpp
+    qt_pcidevicelist.ui
+
     qt_mcadevicelist.hpp
     qt_mcadevicelist.cpp
     qt_mcadevicelist.ui
+
+    qt_eisadevicelist.hpp
+    qt_eisadevicelist.cpp
+    qt_eisadevicelist.ui
 
     qt_memoryviewer.hpp
     qt_memoryviewer.cpp
@@ -312,7 +344,6 @@ add_library(ui STATIC
     qt_vmmanager_mainwindow.ui
 
     ../qt_resources.qrc
-    ./qdarkstyle/dark/darkstyle.qrc
 
     qt_openglshadermanagerdialog.hpp
     qt_openglshadermanagerdialog.cpp
@@ -345,6 +376,10 @@ set(OSD_DIR ${CMAKE_SOURCE_DIR}/src/osd)
 find_path(Vulkan_INCLUDE_DIRS NAMES vulkan/vulkan.h)
 if(NOT Vulkan_INCLUDE_DIRS)
     message(FATAL_ERROR "Vulkan headers (vulkan/vulkan.h) not found")
+endif()
+
+if(RDV2X_DEBUG_MENU AND RDV2X_FOUNDATION AND RDV2X_REGISTER_RESEARCH_CARDS)
+    target_compile_definitions(ui PRIVATE RDV2X_DEBUG_MENU)
 endif()
 
 add_library(osd_backend OBJECT ${OSD_DIR}/imgui/imgui_impl_opengl3.cpp ${OSD_DIR}/imgui/imgui_impl_vulkan.cpp)
@@ -389,14 +424,9 @@ if(RTMIDI)
     target_compile_definitions(ui PRIVATE USE_RTMIDI)
 endif()
 
-if(WACOM)
-    target_compile_definitions(ui PRIVATE USE_WACOM)
-endif()
-
 if(WIN32)
     enable_language(RC)
     target_sources(86Box PUBLIC 86Box-qt.rc)
-    target_sources(plat PRIVATE win_dynld.c)
     # winmm: qt_main.cpp sets the timer resolution with timeBeginPeriod; RtMidi used to bring it in.
     target_link_libraries(86Box dwmapi SetupAPI winmm)
 
@@ -413,71 +443,6 @@ if(WIN32)
     if (MINGW)
         add_compile_definitions(NTDDI_VERSION=0x06010000)
     endif()
-
-    option(SDL_JOYSTICK "Use SDL3 joystick backend instead of raw input" OFF)
-endif()
-
-if(WIN32 AND NOT SDL_JOYSTICK)
-    target_sources(plat PRIVATE win_joystick_rawinput.c)
-    target_link_libraries(86Box hid)
-else()
-    if(SDL2)
-        find_package(SDL2 REQUIRED)
-        include_directories(${SDL2_INCLUDE_DIRS})
-        if(STATIC_BUILD AND TARGET SDL2::SDL2-static)
-            target_link_libraries(86Box SDL2::SDL2-static)
-        elseif(TARGET SDL2::SDL2)
-            target_link_libraries(86Box SDL2::SDL2)
-        else()
-            target_link_libraries(86Box ${SDL2_LIBRARIES})
-        endif()
-        add_compile_definitions(USE_SDL2_LIB=1)
-    else()
-        find_package(SDL3 REQUIRED)
-        include_directories(${SDL3_INCLUDE_DIRS})
-        if(STATIC_BUILD AND TARGET SDL3::SDL3-static)
-            target_link_libraries(86Box SDL3::SDL3-static)
-        elseif(TARGET SDL3::SDL3)
-            target_link_libraries(86Box SDL3::SDL3)
-        else()
-            target_link_libraries(86Box ${SDL3_LIBRARIES})
-        endif()
-    endif()
-    target_sources(plat PRIVATE sdl_joystick.c)
-endif()
-
-if(WIN32 AND NOT MINGW)
-    target_sources(plat PRIVATE win_opendir.c)
-endif()
-
-if(WIN32 AND NOT CPPTHREADS)
-    target_sources(plat PRIVATE win_thread.c)
-endif()
-
-if(WIN32)
-    target_sources(plat PRIVATE
-        win_netsocket.c
-    )
-else()
-    target_sources(plat PRIVATE
-        ../unix/unix_netsocket.c
-    )
-endif()
-
-if(WIN32)
-    target_sources(plat PRIVATE win_cdrom_ioctl.c)
-elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_sources(plat PRIVATE ../unix/linux_cdrom_ioctl.c)
-else()
-    target_sources(plat PRIVATE dummy_cdrom_ioctl.c)
-endif()
-
-if(WIN32)
-    target_sources(plat PRIVATE ../unix/dummy_floppy_ioctl.c)
-elseif(CMAKE_SYSTEM_NAME STREQUAL "FreeBSD" OR CMAKE_SYSTEM_NAME STREQUAL "Darwin")
-    target_sources(plat PRIVATE ../unix/unix_floppy_ioctl.c)
-else()
-    target_sources(plat PRIVATE ../unix/dummy_floppy_ioctl.c)
 endif()
 
 if (APPLE)
@@ -499,8 +464,6 @@ if (WIN32)
     target_sources(ui PRIVATE
         qt_winrawinputfilter.hpp
         qt_winrawinputfilter.cpp
-        qt_vmmanager_windarkmodefilter.hpp
-        qt_vmmanager_windarkmodefilter.cpp
         qt_winmanagerfilter.hpp
         qt_winmanagerfilter.cpp
     )
@@ -545,7 +508,16 @@ if(WIN32)
         else()
             set(QT_WINDOWS_STYLE_PLUGIN Qt${QT_MAJOR}::QWindowsVistaStylePlugin)
         endif()
-        qt_import_plugins(plat INCLUDE Qt${QT_MAJOR}::QWindowsIntegrationPlugin Qt${QT_MAJOR}::QICOPlugin ${QT_WINDOWS_STYLE_PLUGIN})
+        set(QT_IMAGE_PLUGINS Qt${QT_MAJOR}::QICOPlugin)
+        if(TARGET Qt${QT_MAJOR}::QGifPlugin)
+            list(APPEND QT_IMAGE_PLUGINS Qt${QT_MAJOR}::QGifPlugin)
+            target_compile_definitions(ui PRIVATE HAVE_QT_GIF_PLUGIN)
+        endif()
+        if(TARGET Qt${QT_MAJOR}::QJpegPlugin)
+            list(APPEND QT_IMAGE_PLUGINS Qt${QT_MAJOR}::QJpegPlugin)
+            target_compile_definitions(ui PRIVATE HAVE_QT_JPEG_PLUGIN)
+        endif()
+        qt_import_plugins(plat INCLUDE Qt${QT_MAJOR}::QWindowsIntegrationPlugin ${QT_IMAGE_PLUGINS} ${QT_WINDOWS_STYLE_PLUGIN})
         if(AUTOMATION)
             # Headless automation selects QT_QPA_PLATFORM=offscreen. Static
             # Windows builds must import it explicitly, like the native QPA.
@@ -736,6 +708,12 @@ if (EMBED_QTBASE_TRANSLATIONS)
     # Get the Qt translations directory
     get_target_property(QT_QMAKE_EXECUTABLE Qt${QT_MAJOR}::qmake IMPORTED_LOCATION)
     execute_process(COMMAND ${QT_QMAKE_EXECUTABLE} -query QT_INSTALL_TRANSLATIONS OUTPUT_VARIABLE QT_TRANSLATIONS_DIR OUTPUT_STRIP_TRAILING_WHITESPACE)
+    if(QT_STATIC AND MINGW AND USE_QT6)
+        # Workaround for incorrect translations path of MSYS2's static Qt 6
+        string(REGEX REPLACE "-static/translations$" "-static/share/qt${QT_MAJOR}/translations" QT_TRANSLATIONS_DIR_REAL ${QT_TRANSLATIONS_DIR})
+        set(QT_TRANSLATIONS_DIR "${QT_TRANSLATIONS_DIR_REAL}")
+        unset(QT_TRANSLATIONS_DIR_REAL)
+    endif()
 endif()
 
 set(QM_FILES)

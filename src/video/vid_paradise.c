@@ -378,7 +378,7 @@ paradise_out(uint16_t addr, uint8_t val, void *priv)
                         svga->fullchange = 3;
                         svga->memaddr_latch   = ((svga->crtc[0xc] << 8) | svga->crtc[0xd]) + ((svga->crtc[8] & 0x60) >> 5);
                     } else {
-                        svga->fullchange = changeframecount;
+                        svga->fullchange = svga->monitor->mon_changeframecount;
                         svga_recalctimings(svga);
                     }
                 }
@@ -632,10 +632,14 @@ paradise_recalctimings(svga_t *svga)
         if ((svga->gdcreg[6] & 1) || (svga->attrregs[0x10] & 1)) {
             if ((svga->bpp >= 8) && !svga->lowres) {
                 svga->render = svga_render_8bpp_highres;
+                svga->hoverride = 1;
                 if (paradise->type < WD90C11)
                     svga->vram_display_mask = (svga->crtc[0x2f] & 0x02) ? 0x3ffff : paradise->vram_mask;
-            }
-        }
+            } else
+                svga->hoverride = 0;
+        } else
+            svga->hoverride = 0;
+
         if (paradise->type >= WD90C11)  switch (svga->crtc[0x2f] & 0x60) {
             case 0x60: case 0x40:
                 svga->vram_display_mask = 0x3ffff;
@@ -658,6 +662,7 @@ paradise_recalctimings(svga_t *svga)
         svga->clock = (cpuclock * (double) (1ULL << 32)) / svga->getclock(clk_sel, svga->clock_gen);
         if ((svga->gdcreg[6] & 0x01) || (svga->attrregs[0x10] & 0x01)) {
             if ((svga->bpp >= 8) && !svga->lowres) {
+                svga->hoverride = 1;
                 if (svga->bpp == 24) {
                     svga->render = svga_render_24bpp_highres;
                     svga->hdisp /= 3;
@@ -676,10 +681,14 @@ paradise_recalctimings(svga_t *svga)
 
                 svga->vram_display_mask = (svga->crtc[0x2f] & 0x02) ? 0x3ffff : paradise->vram_mask;
             } else if ((svga->bpp <= 8) && svga->lowres && !svga->interlace && (svga->hdisp >= 1024) &&
-                       (svga->miscout >= 0x27) && (svga->miscout <= 0x2f))
+                       (svga->miscout >= 0x27) && (svga->miscout <= 0x2f)) {
+                svga->hoverride = 1;
                 svga->interlace = 1; /*Horrible tweak to re-enable the interlace after returning to
                                        a windowed DOS box in Win3.x*/
-        }
+            } else
+                svga->hoverride = 0;
+        } else
+            svga->hoverride = 0;
     }
 
     /*
@@ -915,13 +924,13 @@ paradise_init_ex(const device_t *info, uint32_t memory, int speedstar24x, int at
     svga_t     *svga     = &paradise->svga;
 
     if (info->local == PVGA1A)
-        video_inform(VIDEO_FLAG_TYPE_SPECIAL, &timing_paradise_pvga1a);
+        video_inform_card(&svga->timing, &timing_paradise_pvga1a, VIDEO_FLAG_TYPE_SPECIAL, video_monitor_pending);
     else if (info->flags & DEVICE_MCA)
-        video_inform(VIDEO_FLAG_TYPE_SPECIAL, &timing_paradise_wd90c_mca);
+        video_inform_card(&svga->timing, &timing_paradise_wd90c_mca, VIDEO_FLAG_TYPE_SPECIAL, video_monitor_pending);
     else if (info->flags & DEVICE_VLB)
-        video_inform(VIDEO_FLAG_TYPE_SPECIAL, &timing_paradise_wd90c_vlb);
+        video_inform_card(&svga->timing, &timing_paradise_wd90c_vlb, VIDEO_FLAG_TYPE_SPECIAL, video_monitor_pending);
     else
-        video_inform(VIDEO_FLAG_TYPE_SPECIAL, &timing_paradise_wd90c_isa);
+        video_inform_card(&svga->timing, &timing_paradise_wd90c_isa, VIDEO_FLAG_TYPE_SPECIAL, video_monitor_pending);
 
     paradise->memory       = memory;
     paradise->speedstar24x = speedstar24x;
@@ -1039,8 +1048,6 @@ paradise_init_ex(const device_t *info, uint32_t memory, int speedstar24x, int at
     svga->miscout = 0;
 
     paradise->type = info->local & 0xff;
-
-    svga->hoverride = 1;
 
     return paradise;
 }
@@ -1409,7 +1416,7 @@ paradise_force_redraw(void *priv)
 {
     paradise_t *paradise = (paradise_t *) priv;
 
-    paradise->svga.fullchange = changeframecount;
+    paradise->svga.fullchange = paradise->svga.monitor->mon_changeframecount;
 }
 
 const device_t paradise_pvga1a_pc2086_device = {

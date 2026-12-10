@@ -96,7 +96,10 @@ static const struct {
         .extid_flags = AC97_SDAC,
         .pcsr_mask   = 0xff,
         .eascr_mask  = 0x02,
-        .vendor_regs = (const ac97_vendor_reg_t[]) {{0, 0x6c, 0x0000, 0x0003}, {0, 0x74, 0x0000, 0x0003}, {0}}
+        /* 0x72 reads 0x8000 on a real SQ2500's STAC9708. The Aureal driver checks it: with
+           bit 15 clear it applies its "LA4 rear inversion" workaround (writes 0x0007 here and
+           negates the Vortex EQ, so front and rear leave the chip in opposite polarity). */
+        .vendor_regs = (const ac97_vendor_reg_t[]) {{0, 0x6c, 0x0000, 0x0003}, {0, 0x6e, 0x0000, 0x000f}, {0, 0x72, 0x8000, 0x0007}, {0, 0x74, 0x0000, 0x0003}, {0}}
     },
     {
         .device      = &stac9721_device,
@@ -745,9 +748,12 @@ ac97_codec_getrate(void *priv, uint8_t reg)
     /* Get configured sample rate, which is always 48000 if VRA/VRM is not set. */
     uint32_t ret = dev->regs[reg >> 1];
 
-    /* Analog Devices: the DAC runs from generator 1 with DLSR (76 bit 10) set, else 0. */
+    /* Analog Devices: the DAC runs from generator 1 with DLSR (76 bit 10) set,
+       the ADC with ALSR (76 bit 8), else from generator 0. */
     if ((reg == 0x2c) && (ac97_codecs[dev->model].misc_flags & AC97_AD_SRG))
         ret = dev->regs[((dev->regs[0x76 >> 1] & 0x0400) ? 0x7a : 0x78) >> 1];
+    else if ((reg == 0x32) && (ac97_codecs[dev->model].misc_flags & AC97_AD_SRG))
+        ret = dev->regs[((dev->regs[0x76 >> 1] & 0x0100) ? 0x7a : 0x78) >> 1];
 
     /* If this is the PCM DAC, double sample rate if DRA is set. */
     if ((reg == 0x2c) && (dev->regs[0x2a >> 1] & AC97_DRA))

@@ -41,6 +41,7 @@ typedef struct bt48x_ramdac_t {
     uint8_t  cmd_r4;
     uint8_t  status;
     uint8_t  type;
+    uint8_t  port_select;
 } bt48x_ramdac_t;
 
 enum {
@@ -54,7 +55,7 @@ enum {
 static void
 bt48x_set_bpp(bt48x_ramdac_t *ramdac, svga_t *svga)
 {
-    if ((!(ramdac->cmd_r2 & 0x20)) || ((ramdac->type >= BT485A) && ((ramdac->cmd_r3 & 0x60) == 0x60)))
+    if (!ramdac->port_select || (!(ramdac->cmd_r2 & 0x20)) || ((ramdac->type >= BT485A) && ((ramdac->cmd_r3 & 0x60) == 0x60)))
         svga->bpp = 8;
     else if ((ramdac->type >= BT485A) && ((ramdac->cmd_r3 & 0x60) == 0x20))
         svga->bpp = 24;
@@ -84,6 +85,17 @@ bt48x_set_bpp(bt48x_ramdac_t *ramdac, svga_t *svga)
         }
     }
     svga_recalctimings(svga);
+}
+
+void
+bt48x_set_port_select(void *priv, int selected, svga_t *svga)
+{
+    bt48x_ramdac_t *ramdac = (bt48x_ramdac_t *) priv;
+
+    if (ramdac->port_select != !!selected) {
+        ramdac->port_select = !!selected;
+        bt48x_set_bpp(ramdac, svga);
+    }
 }
 
 void
@@ -119,7 +131,7 @@ bt48x_ramdac_out(uint16_t addr, int rs2, int rs3, uint8_t val, void *priv, svga_
             break;
         case 0x05: /* Ext Palette Data Register (RS value = 0101) */
             svga->dac_status = 0;
-            svga->fullchange = changeframecount;
+            svga->fullchange = svga->monitor->mon_changeframecount;
             switch (svga->dac_pos) {
                 case 0:
                     svga->dac_r = val;
@@ -361,6 +373,41 @@ bt48x_ramdac_in(uint16_t addr, int rs2, int rs3, void *priv, svga_t *svga)
     return temp;
 }
 
+int
+bt48x_clock_doubled(const void *priv)
+{
+    const bt48x_ramdac_t *ramdac = priv;
+    return !!(ramdac->cmd_r3 & 0x08);
+}
+
+int
+bt48x_interlaced(const void *priv)
+{
+    const bt48x_ramdac_t *ramdac = priv;
+    return !!(ramdac->cmd_r2 & 0x08);
+}
+
+int
+bt48x_clut_bypass(const void *priv)
+{
+    const bt48x_ramdac_t *ramdac = priv;
+    return !!(ramdac->cmd_r1 & 0x10);
+}
+
+int
+bt48x_clut_contiguous(const void *priv)
+{
+    const bt48x_ramdac_t *ramdac = priv;
+    return !!(ramdac->cmd_r2 & 0x04);
+}
+
+int
+bt48x_rgb565(const void *priv)
+{
+    const bt48x_ramdac_t *ramdac = priv;
+    return !!(ramdac->cmd_r1 & 0x08);
+}
+
 void
 bt48x_recalctimings(void *priv, svga_t *svga)
 {
@@ -434,7 +481,7 @@ bt48x_hwcursor_draw(svga_t *svga, int displine)
 
             y_pos = displine;
             x_pos = (offset + svga->x_add) & 2047;
-            p     = buffer32->line[y_pos];
+            p     = svga->monitor->target_buffer->line[y_pos];
 
             if (offset >= svga->dac_hwcursor_latch.x) {
                 switch (mode) {
@@ -502,7 +549,9 @@ bt48x_ramdac_init(const device_t *info)
 {
     bt48x_ramdac_t *ramdac = (bt48x_ramdac_t *) calloc(1, sizeof(bt48x_ramdac_t));
 
-    ramdac->type = info->local;
+    ramdac->type        = info->local;
+    /* Preserve the input selection of cards which do not model PORTSEL. */
+    ramdac->port_select = 1;
 
     /* Set the RAM DAC status byte to the correct ID bits.
 

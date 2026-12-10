@@ -41,7 +41,7 @@ extern "C" {
 #include <86box/machine.h>
 #include <86box/plat.h>
 #include <86box/sound.h>
-#include <cpu.h>
+#include <cpu_table.h>
 #include <86box/thread.h> // required for network.h
 #include <86box/timer.h>  // required for network.h and fdd.h
 #include <86box/cdrom.h>
@@ -562,6 +562,10 @@ VMManagerSystem::launch86Box(bool settings)
         args << "--nohook";
     if (start_in_fullscreen)
         args << "--fullscreen";
+    if (start_fast_forward)
+        args << "--fast-forward";
+    if (start_paused)
+        args << "--paused";
     if (!confirm_exit_cmdl)
         args << "--noconfirm";
 #ifdef Q_OS_WINDOWS
@@ -718,19 +722,16 @@ VMManagerSystem::setupVars()
             display_table[VMManager::Display::Name::Video].append(QString(" (%1)").arg(DeviceConfig::DeviceName(internal_device, internal_device->internal_name, 0)));
     }
 
-    // Secondary video
-    if (video_config.contains("gfxcard_2")) {
-        const device_t *video2_dev = video_get_video_from_old_internal_name(video_config["gfxcard_2"].toUtf8().data()); // Check for migrations first
-        const char *video2_internal_name;
-        int         video2_int;
-        if (video2_dev == nullptr) {
-            video2_int = video_get_video_from_internal_name(video_config["gfxcard_2"].toUtf8().data());
-            video2_dev = video_card_getdevice(video2_int);
-            video2_internal_name = video_get_internal_name(video2_int);
-        } else
-            video2_internal_name = video2_dev->internal_name;
+    for (int slot = 1; slot < GFXCARD_MAX; slot++) {
+        QByteArray name = video_config.value(QStringLiteral("gfxcard_%1").arg(slot + 1)).toUtf8();
+        if (name.isEmpty() || name == "none")
+            continue;
 
-        display_table[VMManager::Display::Name::Video].append(DeviceConfig::DeviceName(video2_dev, video2_internal_name, 1).prepend(VMManagerDetailSection::sectionSeparator));
+        const device_t *device = video_get_video_from_old_internal_name(name.data());
+        if (!device)
+            device = video_card_getdevice(video_get_video_from_internal_name(name.data()));
+        display_table[VMManager::Display::Name::Video].append(
+            DeviceConfig::DeviceName(device, device->internal_name, 1).prepend(VMManagerDetailSection::sectionSeparator));
     }
 
     // Add-on video that's not Voodoo
@@ -1106,7 +1107,7 @@ VMManagerSystem::setupVars()
     // Input (Mouse)
     auto mouse_internal_name                       = input_config["mouse_type"];
     auto mouse_dev                                 = mouse_get_from_internal_name(mouse_internal_name.toUtf8().data());
-    auto mouse_dev_name                            = DeviceConfig::DeviceName(mouse_get_device(mouse_dev), mouse_get_internal_name(mouse_dev), 0);
+    auto mouse_dev_name                            = DeviceConfig::MouseName(mouse_dev, ci);
     display_table[VMManager::Display::Name::Mouse] = mouse_dev_name;
 
     // Input (Tablet)

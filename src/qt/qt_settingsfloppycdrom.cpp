@@ -15,6 +15,7 @@
  *          Copyright 2021 Joakim L. Gilje
  */
 #include <cstdint>
+#include <QSignalBlocker>
 
 extern "C" {
 #include <inttypes.h>
@@ -57,7 +58,7 @@ SettingsFloppyCDROM::setFloppyType(QAbstractItemModel *model, const QModelIndex 
     QIcon icon;
     if (type == 0)
         icon = floppy_disabled_icon;
-    else if (type >= 1 && type <= 6)
+    else if (fdd_type_is_525(type))
         icon = floppy_525_icon;
     else
         icon = floppy_35_icon;
@@ -155,18 +156,33 @@ CDROMName(int type)
     int dvd  = cdrom_get_dvd_speed(type);
     int hd   = cdrom_get_hd_speed(type);
     QStringList parts;
-    if (cd > 0 && cd != -1) parts << QString("%1x CD-ROM").arg(cd);
-    if (cdr) parts << QString("CD-R");
-    if (cdrw) parts << QString("CD-RW");
-    if (dvd > 0 && dvd != -1) parts << QString("%1x DVD-ROM").arg(dvd);
+    if (cd > 0 && cd != -1)
+        parts << QString((dvd != 0) ? "%1x CD" : "%1x").arg(cd);
+
+    if (cdrw)
+        parts << QString("CD-RW");
+    else if (cdr)
+        parts << QString("CD-R");
+
+    if (dvd > 0 && dvd != -1)
+        parts << QString("%1x DVD").arg(dvd);
+    else if (dvd == -1)
+        parts << QString("DVD");
+
     if (hd > 0 && hd != -1) {
         if (cdrom_drive_types[type].hd_type == 1)
-            parts << QString("%1x HD DVD-ROM").arg(hd);
+            parts << QString("%1x HD").arg(hd);
         else
-            parts << QString("%1x Blu-ray").arg(hd);
+            parts << QString("%1x BD").arg(hd);
+    } else if (hd == -1) {
+        if ((cdrom_drive_types[type].hd_type == 1) || (QString(cdrom_drive_types[type].internal_name) == "86ultra"))
+            parts << QString("HD");
+
+        if (cdrom_drive_types[type].hd_type == 0)
+            parts << QString("BD");
     }
     if (!parts.isEmpty())
-        name += " (" + parts.join(" / ") + ")";
+        name += " (" + parts.join("/") + ")";
     return name;
 }
 
@@ -190,6 +206,8 @@ SettingsFloppyCDROM::SettingsFloppyCDROM(QWidget *parent)
 
     scFloppyType                    = new SettingsCompleter(ui->comboBoxFloppyType, nullptr);
     scCDROMType                     = new SettingsCompleter(ui->comboBoxCDROMType, nullptr);
+    connect(ui->comboBoxCDROMType, &QComboBox::currentTextChanged,
+            ui->comboBoxCDROMType, &QComboBox::setToolTip);
 
     floppy_disabled_icon = QIcon(":/settings/qt/icons/floppy_disabled.ico");
     floppy_525_icon      = QIcon(":/settings/qt/icons/floppy_525.ico");
@@ -330,7 +348,7 @@ SettingsFloppyCDROM::SettingsFloppyCDROM(QWidget *parent)
 
     connect(ui->treeViewCDROM->selectionModel(), &QItemSelectionModel::currentRowChanged,
             this, &SettingsFloppyCDROM::onCDROMRowChanged);
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+#if QT_VERSION >= QT_VERSION_CHECK(6, 7, 0)
     connect(ui->checkBoxUnlimitedCapacity, &QCheckBox::checkStateChanged,
             this, &SettingsFloppyCDROM::onUnlimitedCapacityChanged);
 #else
@@ -384,21 +402,73 @@ SettingsFloppyCDROM::~SettingsFloppyCDROM()
 void
 SettingsFloppyCDROM::onCurrentMachineChanged(int machineId)
 {
-    const bool fixed = machines[machineId].init == machine_ibm5140_init;
-    auto *model = ui->treeViewFloppy->model();
-    ui->comboBoxFloppyType->setEnabled(!fixed);
-    ui->checkBoxTurboTimings->setEnabled(!fixed);
-    for (int i = 0; i < FDD_NUM; i++) {
-        ui->treeViewFloppy->setRowHidden(i, QModelIndex(), fixed && i >= 2);
-        if (fixed) {
+    const auto init = machines[machineId].init;
+    auto layout = FloppyLayout::Configurable;
+    if (init == machine_ibm5140_init)
+        layout = FloppyLayout::Convertible;
+    else if (init == machine_at_tandy_vis_init)
+        layout = FloppyLayout::NoDrives;
+
+    if (layout != floppyLayout) {
+        const bool configurable = layout == FloppyLayout::Configurable;
+        const bool noDrives = layout == FloppyLayout::NoDrives;
+        const bool wasConfigurable = floppyLayout == FloppyLayout::Configurable;
+        const bool hadNoDrives = floppyLayout == FloppyLayout::NoDrives;
+        auto *view = ui->treeViewFloppy;
+        auto *model = view->model();
+        const QSignalBlocker selectionSignals(view->selectionModel());
+        if (wasConfigurable)
+            pendingFloppies.resize(FDD_NUM);
+
+        const int fixedType = fdd_get_from_internal_name((char *) "35_2dd");
+        for (int i = 0; i < FDD_NUM; ++i) {
             const auto idx = model->index(i, 0);
-            setFloppyType(model, idx, i < 2 ? fdd_get_from_internal_name((char *) "35_2dd") : 0);
-            model->setData(idx.siblingAtColumn(1), tr("Off"));
+            const auto turbo = idx.siblingAtColumn(1);
+            const int oldType = idx.data(Qt::UserRole).toInt();
+            auto &pending = pendingFloppies[i];
+            if (wasConfigurable)
+                pending = { oldType, turbo.data() == tr("On"), ifa[i] };
+            else if (noDrives && oldType == pending.type)
+                pending.audioProfile = ifa[i];
+
+            int type = 0;
+            if (configurable)
+                type = pending.type;
+            else if (!noDrives && i < 2)
+                type = fixedType;
+
+            if (noDrives)
+                ifa[i] = 0;
+            else if (hadNoDrives || type != oldType)
+                ifa[i] = type == pending.type ? pending.audioProfile : 0;
+            setFloppyType(model, idx, type);
+            model->setData(turbo, configurable && pending.turbo ? tr("On") : tr("Off"));
+            view->setRowHidden(i, QModelIndex(), noDrives || (!configurable && i >= 2));
+            Harddrives::busTrackClass->device_track(type != 0, DEV_FDD, TAPE_BUS_FDC, i);
         }
+
+        if (!noDrives && (!configurable || !view->currentIndex().isValid()))
+            view->setCurrentIndex(model->index(0, 0));
+        if (configurable)
+            pendingFloppies.clear();
+
+        ui->comboBoxFloppyType->setEnabled(configurable);
+        ui->checkBoxTurboTimings->setEnabled(configurable);
+        if (noDrives != hadNoDrives) {
+            auto *tabs = ui->tabWidgetFloppyCDROM;
+#if QT_VERSION >= QT_VERSION_CHECK(5, 15, 0)
+            tabs->setTabVisible(tabs->indexOf(ui->tabFloppy), !noDrives);
+#else
+            if (noDrives)
+                tabs->removeTab(tabs->indexOf(ui->tabFloppy));
+            else
+                tabs->insertTab(0, ui->tabFloppy, QIcon(":/settings/qt/icons/floppy_tab.ico"), tr("Floppy drives"));
+#endif
+        }
+        floppyLayout = layout;
     }
-    if (fixed)
-        ui->treeViewFloppy->setCurrentIndex(model->index(0, 0));
-    onFloppyRowChanged(ui->treeViewFloppy->currentIndex());
+    if (layout != FloppyLayout::NoDrives)
+        onFloppyRowChanged(ui->treeViewFloppy->currentIndex());
 }
 
 int
@@ -491,6 +561,9 @@ SettingsFloppyCDROM::save(int soft)
 void
 SettingsFloppyCDROM::onFloppyRowChanged(const QModelIndex &current)
 {
+    if (!current.isValid())
+        return;
+
     int type = current.siblingAtColumn(0).data(Qt::UserRole).toInt();
     ui->comboBoxFloppyType->setCurrentIndex(type);
     ui->checkBoxTurboTimings->setChecked(current.siblingAtColumn(1).data() == tr("On"));
@@ -564,15 +637,13 @@ SettingsFloppyCDROM::onCDROMRowChanged(const QModelIndex &current)
     ui->checkBoxErrorCheck->setChecked(!inc[current.row()]);
 
     ui->comboBoxBus->setCurrentIndex(-1);
-    auto *model = ui->comboBoxBus->model();
-    auto  match = model->match(model->index(0, 0), Qt::UserRole, bus);
-    if (!match.isEmpty())
-        ui->comboBoxBus->setCurrentIndex(match.first().row());
+    const int busIndex = ui->comboBoxBus->findData(bus);
+    if (busIndex >= 0)
+        ui->comboBoxBus->setCurrentIndex(busIndex);
 
-    model = ui->comboBoxChannel->model();
-    match = model->match(model->index(0, 0), Qt::UserRole, channel);
-    if (!match.isEmpty())
-        ui->comboBoxChannel->setCurrentIndex(match.first().row());
+    const int channelIndex = ui->comboBoxChannel->findData(channel);
+    if (channelIndex >= 0)
+        ui->comboBoxChannel->setCurrentIndex(channelIndex);
 
     /* Unlimited capacity */
     ui->checkBoxUnlimitedCapacity->setChecked(!current.siblingAtColumn(1).data(Qt::UserRole + 4).toUInt());
@@ -666,13 +737,10 @@ SettingsFloppyCDROM::on_comboBoxFloppyType_activated(int index)
 void
 SettingsFloppyCDROM::on_comboBoxFloppyAudio_activated(int)
 {
-    auto    idx  = ui->treeViewFloppy->selectionModel()->currentIndex();
-    int     prof = ui->comboBoxFloppyAudio->currentData().toInt();
-
 #ifndef DISABLE_FDD_AUDIO
-    ifa[idx.row()] = prof;
-#else
-    ifa[i] = 0;
+    const auto idx = ui->treeViewFloppy->currentIndex();
+    if (idx.isValid())
+        ifa[idx.row()] = ui->comboBoxFloppyAudio->currentData().toInt();
 #endif
 }
 
@@ -928,7 +996,7 @@ SettingsFloppyCDROM::on_comboBoxHDBDSpeed_activated(int)
 
 void
 SettingsFloppyCDROM::onUnlimitedCapacityChanged(
-#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+#if QT_VERSION >= QT_VERSION_CHECK(6, 7, 0)
     Qt::CheckState state
 #else
     int state

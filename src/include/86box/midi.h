@@ -63,6 +63,9 @@ typedef struct midi_t {
     int            thruchan;
     int            midi_clockout;
     unsigned int   midi_sysex_start;
+    unsigned int   midi_sysex_pace_start;
+    unsigned int   midi_sysex_pace_delay;
+    int            midi_sysex_pacing;
     unsigned int   midi_sysex_delay;
     unsigned int   midi_pos;
     midi_device_t *m_out_device;
@@ -122,9 +125,7 @@ extern void midi_in_sysex(uint8_t *buffer, uint32_t len);
 #ifdef EMU_DEVICE_H
 extern const device_t rtmidi_output_device;
 extern const device_t rtmidi_input_device;
-#    ifdef USE_OPL4ML
 extern const device_t opl4_midi_device;
-#    endif /* USE_OPL4ML */
 #    ifdef USE_FLUIDSYNTH
 extern const device_t fluidsynth_device;
 #    endif /* USE_FLUIDSYNTH */

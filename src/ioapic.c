@@ -33,6 +33,9 @@
 #include "apic_platform.h"
 #include "ioapic_82093aa.h"
 #include "lapic.h"
+#ifdef USE_VFIO
+#    include <86box/vfio.h>
+#endif
 
 typedef struct ioapic_t {
     /* Config/state gates stay here; apic_platform owns LAPIC topology effects. */
@@ -89,7 +92,8 @@ typedef struct ioapic_t {
     uint8_t       ioapic_arb_id;
     uint8_t       legacy_irq_default_to_pin[IOAPIC_LEGACY_IRQ_COUNT];
     uint8_t       legacy_irq_to_pin[IOAPIC_LEGACY_IRQ_COUNT];
-    uint8_t       pirq_to_intin[4]; /* the board's PIRQ wiring, 0xff for none */
+    uint8_t       pirq_to_intin[IOAPIC_PIRQ_COUNT]; /* the board's PIRQ wiring, 0xff for none */
+    uint8_t       pirq_steered_isa; /* steered PIRQs also reach the inputs of their IRQs */
     uint8_t       ioapic_masked_irq_log_count[24];
     uint8_t       ioapic_irq_log_count[24];
     uint8_t       ioapic_deliver_log_count[24];
@@ -901,17 +905,27 @@ ioapic_pic_intr(int active)
     ioapic_wire_intr_update(dev);
 }
 
-/* The input PIRQ pirq (0-3, A-D) is wired to on this board, with the APIC
+/* The input PIRQ pirq (0-7, A-H) is wired to on this board, with the APIC
    path on; 0xff where it is not wired here, or the path is off. */
 uint8_t
 ioapic_pirq_intin(uint8_t pirq)
 {
     const ioapic_t *dev = ioapic_global;
 
-    if ((dev == NULL) || !dev->uniprocessor_apic || (pirq >= 4))
+    if ((dev == NULL) || !dev->uniprocessor_apic || (pirq >= IOAPIC_PIRQ_COUNT))
         return IOAPIC_LEGACY_IRQ_NC;
 
     return dev->pirq_to_intin[pirq];
+}
+
+/* Whether a PIRQ wired to an input of its own also reaches the input of the
+   IRQ it is steered to. */
+int
+ioapic_pirq_steered_isa(void)
+{
+    const ioapic_t *dev = ioapic_global;
+
+    return (dev != NULL) && dev->uniprocessor_apic && dev->pirq_steered_isa;
 }
 
 /* Whether a PCI interrupt the MP table puts on intin reaches the I/O APIC
@@ -951,6 +965,37 @@ ioapic_legacy_irq_enabled(void)
     ioapic_t *dev = ioapic_global;
 
     return (dev != NULL) && dev->uniprocessor_apic;
+}
+
+/* The input an ISA IRQ line is wired to, 0xff for none. */
+uint8_t
+ioapic_legacy_irq_intin(uint8_t irq)
+{
+    ioapic_t *dev = ioapic_global;
+    uint8_t   pin;
+
+    if ((dev == NULL) || !dev->uniprocessor_apic || (irq >= IOAPIC_LEGACY_IRQ_COUNT))
+        return IOAPIC_LEGACY_IRQ_NC;
+
+    pin = ioapic_legacy_irq_to_pin(dev, irq);
+    return (pin < dev->pins) ? pin : IOAPIC_LEGACY_IRQ_NC;
+}
+
+/* Whether any of the inputs in the mask has its redirection entry unmasked. */
+int
+ioapic_intins_unmasked(uint32_t intins)
+{
+    ioapic_t *dev = ioapic_global;
+
+    if ((dev == NULL) || !dev->uniprocessor_apic)
+        return 0;
+
+    for (uint8_t pin = 0; pin < dev->pins; pin++) {
+        if ((intins & ioapic_82093aa_pin_bit(pin)) && !ioapic_redir_masked(dev->ioapic_redir[pin * 2]))
+            return 1;
+    }
+
+    return 0;
 }
 
 static void
@@ -1115,6 +1160,11 @@ ioapic_eoi(ioapic_t *dev, uint8_t vector)
             continue;
 
         *lowp &= ~IOAPIC_REDIR_REMOTEIRR;
+#ifdef USE_VFIO
+        /* VFIO cannot report a passed-through device deasserting INTx, so
+           resample the level before relying on it again. */
+        vfio_irq_intx_resample_intin(pin);
+#endif
         if (ioapic_log_first(&dev->ioapic_eoi_log_count[pin], 8))
             ioapic_log("IOAPIC: EOI pin=%u vector=%02x line=%u count=%u\n",
                        pin, vector, ioapic_pin_asserted(dev, pin),
@@ -1447,11 +1497,12 @@ ioapic_set_legacy_irq_routing(void *ioapic, const ioapic_legacy_irq_routing_t *r
             dev->legacy_irq_to_pin[irq]         = pin;
         }
     }
-    for (uint8_t pirq = 0; pirq < 4; pirq++) {
+    for (uint8_t pirq = 0; pirq < IOAPIC_PIRQ_COUNT; pirq++) {
         uint8_t pin = routing->pirq_to_intin[pirq];
 
         dev->pirq_to_intin[pirq] = ((pin != 0) && (pin < dev->pins)) ? pin : IOAPIC_LEGACY_IRQ_NC;
     }
+    dev->pirq_steered_isa    = !!routing->pirq_steered_isa;
     dev->legacy_routes_set   = 1;
     dev->legacy_routes_wired = 1;
 }
@@ -1592,7 +1643,12 @@ ioapic_init(UNUSED(const device_t *info))
          !device_get_config_int("disable_apic") &&
          !machine_get_config_int("disable_apic") &&
          cpu_apic_model_capable());
-    dev->post_trigger = (local & IOAPIC_POST_TRIGGER_AMI) ? 0x00 : 0xff;
+    if (local & IOAPIC_POST_TRIGGER_AMI)
+        dev->post_trigger = 0x00;
+    else if (local & IOAPIC_POST_TRIGGER_ACER)
+        dev->post_trigger = 0xb0;
+    else
+        dev->post_trigger = 0xff;
     dev->is_esc       = !!(local & IOAPIC_VARIANT_ESC);
     dev->lapic_only   = !!(local & IOAPIC_VARIANT_NONE);
     dev->is_via       = !!(local & IOAPIC_VARIANT_VIA);

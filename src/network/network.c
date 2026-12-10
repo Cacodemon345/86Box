@@ -11,8 +11,10 @@
  *          Will be done later.
  *
  * Authors: Fred N. van Kempen, <decwiz@yahoo.com>
+ *          Marcos Alves
  *
  *          Copyright 2017-2019 Fred N. van Kempen.
+ *          Copyright 2026 Marcos Alves.
  *
  *          Redistribution and  use  in source  and binary forms, with
  *          or  without modification, are permitted  provided that the
@@ -63,6 +65,7 @@
 #include <86box/ui.h>
 #include <86box/timer.h>
 #include <86box/network.h>
+#include <86box/net_lance.h>
 #include <86box/net_ne2000.h>
 #include <86box/net_pcnet.h>
 #include <86box/net_wd8003.h>
@@ -111,6 +114,7 @@ static const NETWORK_CARD net_cards[] = {
     { &pcnet_am79c960_device      },
     { &pcnet_am79c961_device      },
     { &pcnet_am79c961a_device     },
+    { &de202_device               },
     { &de220p_device              },
     { &ne2000_compat_device       },
     { &ne2100_novell_device       },
@@ -124,6 +128,7 @@ static const NETWORK_CARD net_cards[] = {
     { &ibm_ethernet_efe5_device   },
     { &ibm_ethernet_efd5_device   },
     { &ibm_ethernet_efd4_device   },
+    { &ibm_lana_device            },
     { &ethernext_mc_device        },
     { &wd8003ea_device            },
     { &wd8003eta_device           },
@@ -131,6 +136,8 @@ static const NETWORK_CARD net_cards[] = {
     /* VLB */
     { &pcnet_am79c960_vlb_device  },
     /* PCI */
+    { &threec905_device           },
+    { &threec905b_device          },
     { &pcnet_am79c971_device      },
     { &pcnet_am79c972_device      },
     { &pcnet_am79c973_device      },
@@ -152,6 +159,8 @@ static const NETWORK_CARD net_cards[] = {
     { &via_vt6102_device          },
     { &via_vt6105_device          },
     { &via_vt6105m_device         },
+    /* C-BUS */
+    { &lgy98_device               },
     { NULL                        }
     // clang-format on
 };
@@ -175,7 +184,7 @@ net_cards_migrate[] = {
   // clang-format on
 };
 
-netcard_conf_t net_cards_conf[NET_CARD_MAX];
+netcard_conf_t net_cards_conf[NET_CONF_MAX];
 uint16_t       net_card_current = 0;
 
 /* Global variables. */
@@ -826,7 +835,7 @@ network_rx_put_pkt(netcard_t *card, netpkt_t *pkt)
 void
 network_connect(int id, int connect)
 {
-    if (id >= NET_CARD_MAX)
+    if (id >= NET_CONF_MAX)
         return;
 
     if (connect) {
@@ -839,7 +848,7 @@ network_connect(int id, int connect)
 int
 network_is_connected(int id)
 {
-    if (id >= NET_CARD_MAX)
+    if (id >= NET_CONF_MAX)
         return 0;
 
     return !(net_cards_conf[id].link_state & NET_LINK_DOWN);

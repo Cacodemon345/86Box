@@ -77,6 +77,9 @@ fpu_PUSH(codeblock_t *block, ir_data_t *ir)
 
 int codegen_addr_bound(ir_data_t *ir, int addr_reg, uint32_t *bound, int *is_const);
 
+int call_far_rm(codeblock_t *block, ir_data_t *ir, int is32, int sel_reg, uint16_t sel, uint32_t ret_pc);
+void *call_far_func(codeblock_t *block, int is32);
+
 static inline void
 CHECK_SEG_LIMITS(UNUSED(codeblock_t *block), ir_data_t *ir, x86seg *seg, int addr_reg, int end_offset)
 {
@@ -169,8 +172,17 @@ CHECK_STACK_LIMITS(codeblock_t *block, ir_data_t *ir, int addr_reg, int n, int t
 static inline int
 immediate_off_first_page(codeblock_t *block, uint32_t addr, int len)
 {
-    if (!(((addr + len - 1) ^ block->pc) & ~0xfff))
+    if (!(((addr + len - 1) ^ block->pc) & ~0xfff)) {
+        /*Read from RAM all the same, but a byte the timing model priced by
+          its value is code: a rewrite of it recompiles the block*/
+        for (int c = 0; c < 8; c++) {
+            if ((codegen_op_priced & (1 << c)) && ((codegen_op_priced_pc + c - addr) < (uint32_t) len)) {
+                codegen_mark_code_present(block, addr, len);
+                break;
+            }
+        }
         return 0;
+    }
     codegen_mark_code_present(block, addr, len);
     return 1;
 }

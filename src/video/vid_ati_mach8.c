@@ -7,7 +7,7 @@
  *          This file is part of the 86Box distribution.
  *
  *          Emulation of the 8514/A-compatible Mach8 and Mach32 graphics
- *          chips from ATI for the ISA/VLB/MCA/PCI buses.
+ *          chips from ATI for the ISA/EISA/VLB/MCA/PCI buses.
  *
  * Authors: TheCollector1995.
  *
@@ -33,6 +33,7 @@
 #include "cpu.h"
 #include <86box/timer.h>
 #include <86box/machine.h>
+#include <86box/eisa.h>
 #include <86box/mca.h>
 #include <86box/pci.h>
 #include <86box/rom.h>
@@ -53,7 +54,10 @@
 #define BIOS_MACH8_VGA_WONDER_GT_ROM_PATH "roms/video/mach8/VGAWONGT.VBI"
 #define BIOS_MACH32_ISA_ROM_PATH "roms/video/mach32/ATi Mach32 Graphics Pro ISA.BIN"
 #define BIOS_MACH32_VLB_ROM_PATH "roms/video/mach32/MACH32VLB.VBI"
-#define BIOS_MACH32_MCA_ROM_PATH "roms/video/mach32/MACH32MCA_Olivetti.BIN"
+#define BIOS_MACH32_MCA_EVEN_ROM_PATH "roms/video/mach32/GUP_106_even.bin"
+#define BIOS_MACH32_MCA_ODD_ROM_PATH "roms/video/mach32/GUP_106_odd.bin"
+#define BIOS_MACH32_EISA_EVEN_ROM_PATH "roms/video/mach32/EISA-ATI-MACH32-EVEN-M27C256B.BIN"
+#define BIOS_MACH32_EISA_ODD_ROM_PATH "roms/video/mach32/EISA-ATI-MACH32-ODD-M27C256B.BIN"
 #define BIOS_MACH32_PCI_ROM_PATH "roms/video/mach32/intelopt_00000.rom"
 
 static video_timings_t timing_gfxultra_isa = { .type = VIDEO_ISA, .write_b = 3, .write_w = 3, .write_l =  6, .read_b =  5, .read_w =  5, .read_l = 10 };
@@ -80,8 +84,6 @@ static void mach32_updatemapping(mach_t *mach, svga_t *svga);
 static __inline void mach32_writew_linear(uint32_t addr, uint16_t val, mach_t *mach);
 static __inline void mach32_write_common(uint32_t addr, uint8_t val, mach_t *mach, svga_t *svga);
 static int mach_crt_pointer(mach_t *mach);
-
-static mach_t *reset_state = NULL;
 
 #ifdef ENABLE_MACH_LOG
 int mach_do_log = ENABLE_MACH_LOG;
@@ -124,7 +126,7 @@ mach_log(void *priv, const char *format, ...)
     }
 
 #define READ_PIXTRANS_BYTE_IO(cx, n) \
-    if ((mach->accel.cmd_type == 2) || (mach->accel.cmd_type == 5)) { \
+    if ((mach->accel.cmd_type == 2) || (mach->accel.cmd_type == 4)) { \
         if (dev->bpp) {                                                                                                     \
             if (n == 0)                                                                                                     \
                 mach->accel.pix_trans[(n)] = vga_vram_w[(dev->accel.dest + (cx) + (n)) & (svga->vram_mask >> 1)] & 0xff;    \
@@ -150,7 +152,7 @@ mach_log(void *priv, const char *format, ...)
                 temp |= (dev->vram[((dev->accel.cy * dev->pitch) + (cx) + (n + 1)) & dev->vram_mask] << 8);                                     \
             }                                                                                                                                   \
         }                                                                                                                                       \
-    } else if (((cmd == 2) && (mach->accel.cmd_type == -1)) || (mach->accel.cmd_type == 2) || (mach->accel.cmd_type == 5)) {                    \
+    } else if (((cmd == 2) && (mach->accel.cmd_type == -1)) || (mach->accel.cmd_type == 2) || (mach->accel.cmd_type == 4)) {                    \
         if (dev->bpp)                                                                                                                           \
             temp = vga_vram_w[((dev->accel.dest) + (cx) + (n)) & (svga->vram_mask >> 1)];                                                       \
         else {                                                                                                                                  \
@@ -162,7 +164,7 @@ mach_log(void *priv, const char *format, ...)
                 temp |= (dev->vram[((dev->accel.dest) + (cx) + (n + 1)) & dev->vram_mask] << 8);                                                \
             }                                                                                                                                   \
         }                                                                                                                                       \
-    } else if ((mach->accel.cmd_type == 3) || (mach->accel.cmd_type == 4)) {                                                                    \
+    } else if (mach->accel.cmd_type == 3) {                                                                                                     \
         if (dev->bpp)                                                                                                                           \
             temp = vga_vram_w[(mach->accel.dst_ge_offset + ((dev->accel.cy) * (mach->accel.dst_pitch)) + (cx) + (n)) & (svga->vram_mask >> 1)]; \
         else {                                                                                                                                  \
@@ -1541,7 +1543,6 @@ mach_accel_start(int cmd_type, int cpu_input, int count, uint32_t mix_dat, uint3
             break;
 
         case 3: /*Direct Linedraw (Polyline) from linedraw indexes (0xfeee)*/
-        case 4:
             /* 8514/A-compatible pitch (reset by 4AE8h or MEM_CNTL, left by a GE_PITCH write) plots X
                modulo 1024 (ATI guide pp. 8-21, 8-22): TEST.COM sequence 2 sub-test 22 on the real card. */
             x_mask = ((ATI_GRAPHICS_ULTRA || ATI_8514A_ULTRA) && mach->accel.compat_pitch) ? 0x3ff : -1;
@@ -1707,7 +1708,7 @@ mach_accel_start(int cmd_type, int cpu_input, int count, uint32_t mix_dat, uint3
                                     MIX(mix, dest_dat, src_dat);
                                     dest_dat = (dest_dat & wrt_mask) | (old_dest_dat & ~wrt_mask);
                                 }
-                                if ((mach->accel.dp_config & 0x10) && (cmd_type == 3)) {
+                                if (mach->accel.dp_config & 0x10) {
                                     WRITE(mach->accel.dst_ge_offset + (dev->accel.cy * mach->accel.dst_pitch) + (dev->accel.cx & x_mask), dest_dat);
                                 }
                             }
@@ -1851,7 +1852,7 @@ mach_accel_start(int cmd_type, int cpu_input, int count, uint32_t mix_dat, uint3
                                         dest_dat = (dest_dat & wrt_mask) | (old_dest_dat & ~wrt_mask);
                                     }
 
-                                    if ((mach->accel.dp_config & 0x10) && (cmd_type == 3)) {
+                                    if (mach->accel.dp_config & 0x10) {
                                         if (mach->accel.linedraw_opt & 0x04) {
                                             if (dev->accel.sx < mach->accel.width) {
                                                 WRITE(mach->accel.dst_ge_offset + (dev->accel.cy * mach->accel.dst_pitch) + (dev->accel.cx & x_mask), dest_dat);
@@ -1981,7 +1982,7 @@ mach_accel_start(int cmd_type, int cpu_input, int count, uint32_t mix_dat, uint3
                                     dest_dat = (dest_dat & wrt_mask) | (old_dest_dat & ~wrt_mask);
                                 }
 
-                                if ((mach->accel.dp_config & 0x10) && (cmd_type == 3)) {
+                                if (mach->accel.dp_config & 0x10) {
                                     WRITE(mach->accel.dst_ge_offset + (dev->accel.cy * mach->accel.dst_pitch) + (dev->accel.cx & x_mask), dest_dat);
                                 }
                             }
@@ -2125,7 +2126,7 @@ mach_accel_start(int cmd_type, int cpu_input, int count, uint32_t mix_dat, uint3
                                         dest_dat = (dest_dat & wrt_mask) | (old_dest_dat & ~wrt_mask);
                                     }
 
-                                    if ((mach->accel.dp_config & 0x10) && (cmd_type == 3)) {
+                                    if (mach->accel.dp_config & 0x10) {
                                         if (mach->accel.linedraw_opt & 0x04) {
                                             if (dev->accel.sx < mach->accel.width) {
                                                 WRITE(mach->accel.dst_ge_offset + (dev->accel.cy * mach->accel.dst_pitch) + (dev->accel.cx & x_mask), dest_dat);
@@ -2172,14 +2173,14 @@ mach_accel_start(int cmd_type, int cpu_input, int count, uint32_t mix_dat, uint3
                 }
             }
             mach->accel.poly_fill = 0;
-            mach->accel.line_array[(cmd_type == 4) ? 4 : 0] = dev->accel.cx;
-            mach->accel.line_array[(cmd_type == 4) ? 5 : 1] = dev->accel.cy;
+            mach->accel.line_array[0] = dev->accel.cx;
+            mach->accel.line_array[1] = dev->accel.cy;
             dev->accel.cur_x = dev->accel.cx;
             dev->accel.cur_y = dev->accel.cy;
             mach_log(mach->log,"Done: %i, %i\n", dev->accel.cur_x, dev->accel.cur_y);
             break;
 
-        case 5: /*Horizontal Raster Draw from scan_to_x register (0xcaee)*/
+        case 4: /*Horizontal Raster Draw from scan_to_x register (0xcaee)*/
             x_mask = ((ATI_GRAPHICS_ULTRA || ATI_8514A_ULTRA) && mach->accel.compat_pitch) ? 0x3ff : -1; /*as case 3*/
             /* A horizontal raster draw can also be driven purely through the
                8514/A-compatible register view: the ATI Graphics Ultra BIOS sets
@@ -2635,7 +2636,7 @@ mach_accel_out_pixtrans(svga_t *svga, mach_t *mach, ibm8514_t *dev, uint16_t val
     bkgd_sel = (mach->accel.dp_config >> 7) & 3;
     mono_src = (mach->accel.dp_config >> 5) & 3;
 
-    if ((mach->accel.dp_config & 0x04) && (mach->accel.cmd_type != 5)) {
+    if ((mach->accel.dp_config & 0x04) && (mach->accel.cmd_type != 4)) {
         mach_log(mach->log,"Read Host Monochrome Data.\n");
         val = (val >> 8) | (val << 8);
         swap = 1;
@@ -2688,6 +2689,58 @@ mach_accel_out_pixtrans(svga_t *svga, mach_t *mach, ibm8514_t *dev, uint16_t val
     }
 }
 
+static uint8_t
+mach_rom_window_readb(uint32_t addr, void *priv)
+{
+    const mach_t     *mach     = (mach_t *) priv;
+    uint32_t          window   = (addr >> 12) & 3;
+    uint32_t          page     = (mach->regs[0xa4 + (window >> 1)] >> ((window & 1) << 2)) & 0x0f;
+
+    return mach->bios_rom.rom[(page << 12) | (addr & 0x0fff)];
+}
+
+static uint16_t
+mach_rom_window_readw(uint32_t addr, void *priv)
+{
+    return mach_rom_window_readb(addr, priv) | (mach_rom_window_readb(addr + 1, priv) << 8);
+}
+
+static uint32_t
+mach_rom_window_readl(uint32_t addr, void *priv)
+{
+    return mach_rom_window_readw(addr, priv) | (mach_rom_window_readw(addr + 2, priv) << 16);
+}
+
+static void
+mach_rom_window_recalc(mach_t *mach)
+{
+    for (int i = 0; i < 4; i++) {
+        uint32_t page = (mach->regs[0xa4 + (i >> 1)] >> ((i & 1) << 2)) & 0x0f;
+
+        mem_mapping_set_exec(&mach->rom_window[i], mach->bios_rom.rom + (page << 12));
+    }
+
+    /* The same addresses now hold different code. */
+    mem_invalidate_range(0xc4000, 0xc7fff);
+}
+
+/* Call after loading the 64 KB image at C0000. */
+static void
+mach_rom_paging_init(mach_t *mach)
+{
+    mem_mapping_set_addr(&mach->bios_rom.mapping, 0xc0000, 0x4000);
+    for (int i = 0; i < 4; i++)
+        mem_mapping_add(&mach->rom_window[i], 0xc4000 + (i << 12), 0x1000,
+                        mach_rom_window_readb, mach_rom_window_readw, mach_rom_window_readl,
+                        NULL, NULL, NULL,
+                        NULL, MEM_MAPPING_EXTERNAL | MEM_MAPPING_ROM_WS, mach);
+
+    mach->rom_paged  = 1;
+    mach->regs[0xa4] = 0x54;
+    mach->regs[0xa5] = 0x76;
+    mach_rom_window_recalc(mach);
+}
+
 static void
 mach_out(uint16_t addr, uint8_t val, void *priv)
 {
@@ -2724,6 +2777,11 @@ mach_out(uint16_t addr, uint8_t val, void *priv)
                         svga_recalctimings(svga);
                     }
                     break;
+                case 0xa4:
+                case 0xa5:
+                    if (mach->rom_paged && (old != val))
+                        mach_rom_window_recalc(mach);
+                    break;
                 case 0xa7:
                     if ((old ^ val) & 0x80) {
                         mach_log(mach->log,"ATI A7 bit 7.\n");
@@ -2740,10 +2798,11 @@ mach_out(uint16_t addr, uint8_t val, void *priv)
                     break;
                 case 0xb0:
                     if ((old ^ val) & 0x60) {
-                        mach_log(mach->log, "Extended VGA mode on=%x, Accel BPP=%d, val=%02x, old=%02x, crtpitchregcnt=%d, gepitchregcnt=%d.\n", dev->mode, dev->accel_bpp, val & 0x20, old & 0x20, mach->crt_pitch_reg_cnt, mach->ge_pitch_reg_cnt);
-                        svga_recalctimings(svga);
+                        mach_log(mach->log,"Extended VGA mode on=%x, Accel BPP=%d, val=%02x, old=%02x.\n", dev->mode, dev->accel_bpp, val & 0x20, old & 0x20);
                         mach_log(mach->log,"ATI B0 bits 5-6: old=%02x, val=%02x, on=%d, bpp=%d, hires=%x, vgahires=%02x, base=%05x.\n",
                               old & 0x60, val & 0x60, dev->on, dev->accel_bpp, dev->accel.advfunc_cntl & 0x04, svga->gdcreg[5] & 0x60, svga->mapping.base);
+                        svga_recalctimings(svga);
+                        mach32_updatemapping(mach, svga);
                     }
                     break;
                 case 0xae:
@@ -2784,7 +2843,7 @@ mach_out(uint16_t addr, uint8_t val, void *priv)
                     ati_eeprom_write(&mach->eeprom, val & 0x08, val & 0x02, val & 0x01);
                     break;
                 case 0xb6:
-                    if ((old ^ val) & 0x10) {
+                    if ((old ^ val) & 0x11) {
                         mach_log(mach->log,"ATI B6 bit 4.\n");
                         svga_recalctimings(svga);
                     }
@@ -3113,7 +3172,7 @@ ati_render_24bpp(svga_t *svga)
         return;
 
     if (svga->changedvram[svga->memaddr >> 12] || svga->changedvram[(svga->memaddr >> 12) + 1] || svga->fullchange) {
-        p = &buffer32->line[svga->displine + svga->y_add][svga->x_add];
+        p = &svga->monitor->target_buffer->line[svga->displine + svga->y_add][svga->x_add];
 
         if (svga->firstline_draw == 2000)
             svga->firstline_draw = svga->displine;
@@ -3170,7 +3229,7 @@ ati_render_32bpp(svga_t *svga)
         return;
 
     if (svga->changedvram[svga->memaddr >> 12] || svga->changedvram[(svga->memaddr >> 12) + 1] || svga->changedvram[(svga->memaddr >> 12) + 2] || svga->fullchange) {
-        p = &buffer32->line[svga->displine + svga->y_add][svga->x_add];
+        p = &svga->monitor->target_buffer->line[svga->displine + svga->y_add][svga->x_add];
 
         if (svga->firstline_draw == 2000)
             svga->firstline_draw = svga->displine;
@@ -3242,25 +3301,29 @@ mach_set_resolution(mach_t *mach, svga_t *svga)
 
                 mach_log(mach->log,"640x480: EEPROM11=%02x, EEPROMD=%04x, EEPROM9=%04x, EEPROM4=%02x.\n", mach->eeprom.data[0x11] & 0xff, mach->eeprom.data[0x0d], mach->eeprom.data[9], mach->eeprom.data[4] & 0xff);
             } else if ((dev->hdisp == 800) && (dev->vdisp == 600)) {
-                switch ((mach->eeprom.data[0x14] & 0xff) << 2) {
-                    case 0x0c:
-                    case 0x7c:
-                        break;
-                    default:
-                        dev->disp_cntl &= ~0x10;
-                        break;
+                if (!(mach->accel.clock_sel & 0x01)) {
+                    switch ((mach->eeprom.data[0x14] & 0xff) << 2) {
+                        case 0x0c:
+                        case 0x7c:
+                            break;
+                        default:
+                            dev->disp_cntl &= ~0x10;
+                            break;
+                    }
                 }
                 if (dev->mode != ATI_MODE)
                     mach->accel.clock_sel = (mach->accel.clock_sel & 0x01) | ((mach->eeprom.data[0x14] & 0xff) << 2);
 
                 mach_log(mach->log,"800x600: EEPROM1E=%02x, EEPROM1A=%04x, EEPROM18=%04x, EEPROM14=%02x.\n", mach->eeprom.data[0x1e] & 0xff, mach->eeprom.data[0x1a], mach->eeprom.data[0x18], mach->eeprom.data[0x14] & 0xff);
             } else if ((dev->hdisp == 1024) && (dev->vdisp == 768)) {
-                switch (((mach->eeprom.data[4] >> 8) & 0xff) << 2) {
-                    case 0x1c:
-                        break;
-                    default:
-                        dev->disp_cntl &= ~0x10;
-                        break;
+                if (!(mach->accel.clock_sel & 0x01)) {
+                    switch (((mach->eeprom.data[4] >> 8) & 0xff) << 2) {
+                        case 0x1c:
+                            break;
+                        default:
+                            dev->disp_cntl &= ~0x10;
+                            break;
+                    }
                 }
                 if (dev->mode != ATI_MODE)
                     mach->accel.clock_sel = (mach->accel.clock_sel & 0x01) | (((mach->eeprom.data[4] >> 8) & 0xff) << 2);
@@ -3289,10 +3352,12 @@ mach_set_resolution(mach_t *mach, svga_t *svga)
                         mach->accel.clock_sel = (mach->accel.clock_sel & 0x01) | 0x50;
                 }
             } else if ((dev->hdisp == 800) && (dev->vdisp == 600)) {
-                if (!(mach->eeprom.data[8] & 0x01) && !(mach->eeprom.data[8] & 0x02))
-                    dev->disp_cntl &= ~0x10;
+                if (!(mach->accel.clock_sel & 0x01)) {
+                    if (!(mach->eeprom.data[8] & 0x01) && !(mach->eeprom.data[8] & 0x02))
+                        dev->disp_cntl &= ~0x10;
+                }
 
-                mach_log(mach->log,"800x600: EEPROM8=%02x, clksel=%02x.\n", mach->eeprom.data[8] & 0xff, mach->accel.clock_sel & 0xff);
+                mach_log(mach->log,"800x600: EEPROM8=%02x, clksel=%02x, extmode=%x.\n", mach->eeprom.data[8] & 0xff, mach->accel.clock_sel & 0xff, dev->mode);
                 if (dev->mode != ATI_MODE) { /*Prevent wrong refresh rates by accident*/
                     if (mach->eeprom.data[8] & 0x80) { /*Stored parameters and/or reserved values*/
                         if (mach->eeprom.data[8] & 0x20)
@@ -3303,16 +3368,22 @@ mach_set_resolution(mach_t *mach, svga_t *svga)
                         mach->accel.clock_sel = (mach->accel.clock_sel & 0x01) | 0x1c;
                     else if (mach->eeprom.data[8] & 0x08)
                         mach->accel.clock_sel = (mach->accel.clock_sel & 0x01) | 0x30;
-                    else if (mach->eeprom.data[8] & 0x05)
+                    else if (mach->eeprom.data[8] & 0x05) {
                         mach->accel.clock_sel = (mach->accel.clock_sel & 0x01) | 0x0c;
-                    else if (mach->eeprom.data[8] & 0x02)
+                        if (mach->eeprom.data[8] & 0x01)
+                            dev->disp_cntl |= 0x10;
+                    } else if (mach->eeprom.data[8] & 0x02) {
+                        dev->disp_cntl |= 0x10;
                         mach->accel.clock_sel = (mach->accel.clock_sel & 0x01) | 0x7c;
+                    }
                 }
             } else if ((dev->hdisp == 1024) && (dev->vdisp == 768)) {
-                if (!(mach->eeprom.data[9] & 0x01))
-                    dev->disp_cntl &= ~0x10;
+                if (!(mach->accel.clock_sel & 0x01)) {
+                    if (!(mach->eeprom.data[9] & 0x01))
+                        dev->disp_cntl &= ~0x10;
+                }
 
-                mach_log(mach->log,"1024x768: EEPROM9=%02x, clksel=%02x.\n", mach->eeprom.data[9] & 0xff, mach->accel.clock_sel & 0xff);
+                mach_log(mach->log,"1024x768: EEPROM9=%02x, clksel=%02x, extmode=%x.\n", mach->eeprom.data[9] & 0xff, mach->accel.clock_sel & 0xff, dev->mode);
                 if (dev->mode != ATI_MODE) { /*Prevent wrong refresh rates by accident*/
                     if (mach->eeprom.data[9] & 0x80) { /*Stored parameters and/or reserved values*/
                         switch (mach->eeprom.data[9] & 0x7f) {
@@ -3329,18 +3400,27 @@ mach_set_resolution(mach_t *mach, svga_t *svga)
                         mach->accel.clock_sel = (mach->accel.clock_sel & 0x01) | 0x38;
                     else if (mach->eeprom.data[9] & 0x02)
                         mach->accel.clock_sel = (mach->accel.clock_sel & 0x01) | 0x3c;
-                    else if (mach->eeprom.data[9] & 0x01)
-                        mach->accel.clock_sel = (mach->accel.clock_sel & 0x01) | 0x2c;
+                    else if (mach->eeprom.data[9] & 0x01) {
+                        dev->disp_cntl |= 0x10;
+                        mach->accel.clock_sel = (mach->accel.clock_sel & 0x01) | 0x1c;
+                    }
                 }
             } else if ((dev->hdisp == 1280) && (dev->vdisp == 1024)) {
-                if (mach->eeprom.data[0x0a] & 0x80) {
-                    if (mach->eeprom.data[0x0a] & 0x07)
-                        dev->disp_cntl &= ~0x10;
+                if (!(mach->accel.clock_sel & 0x01)) {
+                    if (mach->eeprom.data[0x0a] & 0x80) {
+                        if ((mach->eeprom.data[0x0a] & 0x07) >= 0x03)
+                            dev->disp_cntl &= ~0x10;
+                    }
                 }
-                mach_log(mach->log,"1280x1024: EEPROMA=%02x, clksel=%02x.\n", mach->eeprom.data[0x0a] & 0xff, mach->accel.clock_sel & 0xff);
+                mach_log(mach->log,"1280x1024: EEPROMA=%02x, clksel=%02x, extmode=%x.\n", mach->eeprom.data[0x0a] & 0xff, mach->accel.clock_sel & 0xff, dev->mode);
                 if (dev->mode != ATI_MODE) { /*Prevent wrong refresh rates by accident*/
                     if (mach->eeprom.data[0x0a] & 0x80) { /*Stored parameters and/or reserved values*/
                         switch (mach->eeprom.data[0x0a] & 0x7f) {
+                            case 0x01:
+                            case 0x02:
+                                dev->disp_cntl |= 0x10;
+                                mach->accel.clock_sel = (mach->accel.clock_sel & 0x01) | 0x2c;
+                                break;
                             case 0x03:
                                 mach->accel.clock_sel = (mach->accel.clock_sel & 0x01) | 0x28;
                                 break;
@@ -3353,8 +3433,10 @@ mach_set_resolution(mach_t *mach, svga_t *svga)
                             default:
                                 break;
                         }
-                    } else if (mach->eeprom.data[0x0a] & 0x03)
+                    } else if (mach->eeprom.data[0x0a] & 0x03) {
+                        dev->disp_cntl |= 0x10;
                         mach->accel.clock_sel = (mach->accel.clock_sel & 0x01) | 0x2c;
+                    }
                 }
             }
             svga_recalctimings(svga);
@@ -3389,7 +3471,10 @@ ati8514_recalctimings(svga_t *svga)
             dev->vdisp = dev->dispend;
         }
 
-        dev->accel.ge_offset -= mach->accel.crt_offset;
+        /* The CRT starts each frame at CRT_OFFSET; the engine draws at GE_OFFSET
+           independently, so a page flip is a CRT_OFFSET write alone. */
+        dev->memaddr_latch     = mach->accel.crt_offset >> 2;
+        mach->accel.crt_offset = 0;
         _8514_clock_sel = (mach->accel.clock_sel >> 2) & 0x0f;
 
         mach->accel.src_pitch = dev->pitch;
@@ -3441,6 +3526,7 @@ mach8_recalctimings(svga_t *svga)
     mach_log(mach->log,"ON=%d, override=%d, gelo=%04x, gehi=%04x, crtlo=%04x, crthi=%04x, vgahdisp=%d, ibmon=%x, ation=%x, graph1=%x.\n", dev->on, svga->override, mach->accel.ge_offset_lo, mach->accel.ge_offset_hi, mach->accel.crt_offset_lo, mach->accel.crt_offset_hi, svga->hdisp, dev->accel.advfunc_cntl & 0x01, mach->accel.clock_sel & 0x01, svga->gdcreg[6] & 0x01);
 
     if (dev->on) {
+        svga->hoverride                 = 1;
         dev->interlace                  = !!(dev->disp_cntl & 0x10);
         dev->pitch                      = dev->ext_pitch;
         dev->rowoffset                  = dev->ext_crt_pitch;
@@ -3469,15 +3555,12 @@ mach8_recalctimings(svga_t *svga)
         if (mach->accel.clock_sel & 0x40)
             svga->clock_8514 *= 2.0;
 
-        if (dev->bpp) {
-            dev->accel.ge_offset <<= 1;
-            mach->accel.crt_offset <<= 1;
-        } else {
-            dev->accel.ge_offset <<= 2;
-            mach->accel.crt_offset <<= 2;
-        }
-
-        dev->accel.ge_offset -= mach->accel.crt_offset;
+        dev->accel.ge_offset <<= 2;
+        mach->accel.crt_offset <<= 2;
+        /* 8 bpp: the CRT starts each frame at CRT_OFFSET and the engine draws
+           at GE_OFFSET independently, so a page flip is a CRT_OFFSET write. */
+        dev->memaddr_latch     = mach->accel.crt_offset >> 2;
+        mach->accel.crt_offset = 0;
 
         dev->h_disp_time = dev->h_disp >> 3;
         svga->render = svga_render_blank;
@@ -3501,6 +3584,7 @@ mach8_recalctimings(svga_t *svga)
         svga->render8514 = ibm8514_render_8bpp;
     } else {
         /*Standard/ATI VGA mode, not 8514/A mode*/
+        svga->hoverride = 1;
         dev->mode = VGA_MODE;
         if (mach->regs[0xad] & 0x01)
             svga->htotal += 0x100;
@@ -3584,8 +3668,10 @@ mach8_recalctimings(svga_t *svga)
                             svga->rowoffset <<= 1;
                         }
                     }
-                }
-            }
+                } else if (!svga->ati_4color)
+                    svga->hoverride = 0;
+            } else
+                svga->hoverride = 0;
         }
     }
 
@@ -3593,8 +3679,6 @@ mach8_recalctimings(svga_t *svga)
        pixels, so the VGA sync still reaches the monitor but the picture is black. */
     if (!dev->on && (mach->accel.max_waitstates & 0x400))
         svga->render = svga_render_blank;
-
-    svga->hoverride = 1;
 }
 
 static void
@@ -3608,6 +3692,7 @@ mach32_recalctimings(svga_t *svga)
     mach_log(mach->log,"ON=%d, interlace=%d, override=%d, gelo=%04x, gehi=%04x, crtlo=%04x, crthi=%04x, vgahdisp=%d, ibmon=%x, ation=%x, graph1=%x.\n", dev->on,  dev->disp_cntl_interlace, svga->override, mach->accel.ge_offset_lo, mach->accel.ge_offset_hi, mach->accel.crt_offset_lo, mach->accel.crt_offset_hi, svga->hdisp, dev->accel.advfunc_cntl & 0x01, mach->accel.clock_sel & 0x01, svga->gdcreg[6] & 0x01);
 
     if (dev->on) {
+        svga->hoverride                 = 1;
         svga->interlace                 = !!(dev->disp_cntl & 0x10);
         dev->pitch                      = dev->ext_pitch;
         svga->rowoffset                 = dev->ext_crt_pitch;
@@ -3615,6 +3700,7 @@ mach32_recalctimings(svga_t *svga)
         dev->accel.ge_offset            = (mach->accel.ge_offset_lo | (mach->accel.ge_offset_hi << 16));
         mach->accel.crt_offset          = (mach->accel.crt_offset_lo | (mach->accel.crt_offset_hi << 16));
         svga->split                     = 0xffffff;
+        dev->memaddr_latch              = 0;
 
         dev->h_disp = dev->hdisp;
         dev->dispend = dev->vdisp;
@@ -3762,6 +3848,7 @@ mach32_recalctimings(svga_t *svga)
         }
     } else {
         /*Standard/ATI VGA mode, not 8514/A mode*/
+        svga->hoverride = 1;
         dev->mode = VGA_MODE;
         if (svga->miscout & 0x04)
             clock_sel |= 0x01;
@@ -3829,11 +3916,12 @@ mach32_recalctimings(svga_t *svga)
                             svga->rowoffset <<= 1;
                         }
                     }
-                }
-            }
+                } else
+                    svga->hoverride = 0;
+            } else
+                svga->hoverride = 0;
         }
     }
-    svga->hoverride = 1;
 }
 
 /* Graphics Ultra (measured on a real card): runs the short stroke in progress to its end, every
@@ -4169,6 +4257,8 @@ mach_accel_out_fifo(mach_t *mach, svga_t *svga, ibm8514_t *dev, uint16_t port, u
             }
             dev->on = dev->accel.advfunc_cntl & 0x01;
             dev->mode = IBM_MODE;
+            if (dev->on)
+                mach->accel.clock_sel &= ~0x01;
 
             mach_log(mach->log,"[%04X:%08X]: ATI 8514/A: (0x%04x): ON=%d, valxor=%x, shadow crt=%x, hdisp=%d, vdisp=%d, extmode=%02x, accelbpp=%d, crt=%d, clksel=%02x, crtc1=%02x.\n",
                      CS, cpu_state.pc, port, val & 0x01, dev->on, dev->accel.advfunc_cntl & 0x04, dev->hdisp, dev->vdisp, mach->regs[0xb0] & 0x20, dev->accel_bpp, dev->extended_mode, mach->accel.clock_sel & 0xfe, svga->crtc[1]);
@@ -4602,12 +4692,16 @@ mach_accel_out_fifo(mach_t *mach, svga_t *svga, ibm8514_t *dev, uint16_t port, u
                 WRITE8(port, mach->accel.crt_offset_lo, val);
             }
             mach_log(mach->log,"ATI 8514/A: (0x%04x) CRT Offset Low val=0x%02x, len=%d.\n", port, val, len);
+            if (!ATI_MACH32 && !dev->bpp)
+                dev->memaddr_latch = mach->accel.crt_offset_lo | (mach->accel.crt_offset_hi << 16);
             break;
 
         case 0x2eee:
         case 0x2eef:
             mach->accel.crt_offset_hi = val & 0x0f;
             mach_log(mach->log,"ATI 8514/A: (0x%04x) CRT Offset High val=0x%02x, len=%d.\n", port, val, len);
+            if (!ATI_MACH32 && !dev->bpp)
+                dev->memaddr_latch = mach->accel.crt_offset_lo | (mach->accel.crt_offset_hi << 16);
             break;
 
         case 0x32ee:
@@ -4625,7 +4719,8 @@ mach_accel_out_fifo(mach_t *mach, svga_t *svga, ibm8514_t *dev, uint16_t port, u
                 mach->fifo_test_idx = 0;
                 dev->fifo_idx       = 0;
                 for (int i = 0; i < queued; i++) {
-                    dev->accel_out_fifo(mach, mach->fifo_test_port[i], mach->fifo_test_data[i], 2);
+                    dev->accel_out_fifo(ATI_8514A_ULTRA ? (void *) svga : (void *) mach,
+                                        mach->fifo_test_port[i], mach->fifo_test_data[i], 2);
                 }
             }
             if (ATI_GRAPHICS_ULTRA || ATI_MACH32)
@@ -4695,6 +4790,8 @@ mach_accel_out_fifo(mach_t *mach, svga_t *svga, ibm8514_t *dev, uint16_t port, u
             }
             dev->on = mach->accel.clock_sel & 0x01;
             dev->mode = ATI_MODE;
+            if (dev->on)
+                dev->accel.advfunc_cntl &= ~0x01;
 
             mach_log(mach->log,"[%04X:%08X]: ATI 8514/A: (0x%04x): ON=%d, val=%04x, xor=%d, hdisp=%d, vdisp=%d, accelbpp=%d, len=%d.\n",
                      CS, cpu_state.pc, port, mach->accel.clock_sel & 0x01, val, dev->on, dev->hdisp, dev->vdisp, dev->accel_bpp, len);
@@ -4865,7 +4962,7 @@ mach_accel_out_fifo(mach_t *mach, svga_t *svga, ibm8514_t *dev, uint16_t port, u
                         break;
                 }
                 svga_set_ramdac_type(svga, !!(mach->accel.ext_ge_config & 0x4000));
-                mach_log(mach->log,"ATI 8514/A: (0x%04x) Extended Configuration=%04x, val=%04x, extcrt=%d.\n", port, mach->accel.ext_ge_config, val, dev->extended_mode);
+                mach_log(mach->log,"ATI 8514/A: (0x%04x) Extended Configuration=%04x, val=%04x, extcrt=%d, 8514bpp=%d.\n", port, mach->accel.ext_ge_config, val, dev->extended_mode, dev->accel_bpp);
                 mach_set_resolution(mach, svga);
                 svga_recalctimings(svga);
                 mach32_updatemapping(mach, svga);
@@ -5080,7 +5177,7 @@ mach_accel_out_fifo(mach_t *mach, svga_t *svga, ibm8514_t *dev, uint16_t port, u
                 }
                 dev->data_available  = 0;
                 dev->data_available2 = 0;
-                mach->accel.cmd_type = 5; /*Horizontal Raster Draw from scan_to_x register (0xcaee)*/
+                mach->accel.cmd_type = 4; /*Horizontal Raster Draw from scan_to_x register (0xcaee)*/
                 mach_log(mach->log, "ScanToX len=%d, DX=%d, DY=%d.\n", val, dev->accel.cur_x, dev->accel.cur_y);
                 mach_log(mach->log,".\n");
 
@@ -5258,8 +5355,8 @@ mach_accel_out_fifo(mach_t *mach, svga_t *svga, ibm8514_t *dev, uint16_t port, u
                     mach->accel.line_idx    = 4;
                     break;
                 }
-                if ((mach->accel.line_idx == 3) || (mach->accel.line_idx == 5)) {
-                    mach->accel.cmd_type = (mach->accel.line_idx == 5) ? 4 : 3;
+                if (mach->accel.line_idx == 3) {
+                    mach->accel.cmd_type = 3;
                     frgd_sel = mach_frgd_sel(mach, dev);
                     bkgd_sel = (mach->accel.dp_config >> 7) & 3;
                     mono_src = (mach->accel.dp_config >> 5) & 3;
@@ -5284,7 +5381,7 @@ mach_accel_out_fifo(mach_t *mach, svga_t *svga, ibm8514_t *dev, uint16_t port, u
 
                     mach_log(mach->log,"LineDraw type=%x, dpconfig=%04x.\n", mach->accel.cmd_type, mach->accel.dp_config);
                     mach_accel_start(mach->accel.cmd_type, 0, -1, -1, 0, svga, mach, dev);
-                    mach->accel.line_idx = (mach->accel.line_idx == 5) ? 4 : 2;
+                    mach->accel.line_idx = 2;
                     break;
                 }
                 mach->accel.line_idx++;
@@ -5317,14 +5414,14 @@ mach_accel_in_fifo(mach_t *mach, svga_t *svga, ibm8514_t *dev, uint16_t port, in
 
     switch (port) {
         case 0x82e8:
-            if ((mach->accel.cmd_type == 3) || (mach->accel.cmd_type == 4))
+            if (mach->accel.cmd_type == 3)
                 temp = (ATI_GRAPHICS_ULTRA || ATI_8514A_ULTRA) ? (mach->accel.cy_end_line & 0x7ff) : mach->accel.cy_end_line; /*11 bits on the card*/
             else
                 temp = ibm8514_accel_in_fifo(svga, port, len);
             break;
 
         case 0x86e8:
-            if ((mach->accel.cmd_type == 3) || (mach->accel.cmd_type == 4))
+            if (mach->accel.cmd_type == 3)
                 temp = (ATI_GRAPHICS_ULTRA || ATI_8514A_ULTRA) ? (mach->accel.cx_end_line & 0x7ff) : mach->accel.cx_end_line; /*11 bits on the card*/
             else
                 temp = ibm8514_accel_in_fifo(svga, port, len);
@@ -5364,7 +5461,7 @@ mach_accel_in_fifo(mach_t *mach, svga_t *svga, ibm8514_t *dev, uint16_t port, in
 
                                 mach_log(mach->log,"2Force Busy=%d, frgdsel=%d, bkgdsel=%d, monosrc=%d, read=%d, dpconfig=%04x, back=%d.\n", dev->force_busy, frgd_sel, bkgd_sel, mono_src, mach_pixel_read(mach), mach->accel.dp_config, dev->accel.cmd_back);
                                 break;
-                            case 5:
+                            case 4:
                                 if (dev->accel.sx >= mach->accel.width)
                                     dev->force_busy = 0;
                                 break;
@@ -5399,7 +5496,7 @@ mach_accel_in_fifo(mach_t *mach, svga_t *svga, ibm8514_t *dev, uint16_t port, in
                                 if (dev->accel.sy >= mach->accel.height)
                                     dev->data_available = 0;
                                 break;
-                            case 5:
+                            case 4:
                                 /* The raster draw resets SX when it finishes, so on the Graphics Ultra the end
                                    of the draw is what ends a read (measured on a real card). */
                                 if ((dev->accel.sx >= mach->accel.width) || dev->accel.cmd_back)
@@ -5450,7 +5547,7 @@ mach_accel_in_fifo(mach_t *mach, svga_t *svga, ibm8514_t *dev, uint16_t port, in
                                 if (dev->accel.sy >= mach->accel.height)
                                     dev->data_available2 = 0;
                                 break;
-                            case 5:
+                            case 4:
                                 if ((dev->accel.sx >= mach->accel.width) || dev->accel.cmd_back)
                                     dev->data_available2 = 0;
                                 break;
@@ -5513,7 +5610,7 @@ mach_accel_in_fifo(mach_t *mach, svga_t *svga, ibm8514_t *dev, uint16_t port, in
                             mach_accel_start(mach->accel.cmd_type, 1, 1, -1, 0, svga, mach, dev);
                         }
                     } else if (!dev->bpp && (mach_frgd_sel(mach, dev) != 3) &&
-                               (((mach->accel.cmd_type == 2) && (mach->accel.dp_config & 0x200)) || (mach->accel.cmd_type == 5))) {
+                               (((mach->accel.cmd_type == 2) && (mach->accel.dp_config & 0x200)) || (mach->accel.cmd_type == 4))) {
                         /* Colour read of a blit or a raster draw: with 16-bit data two pixels per word taken
                            along the trajectory, so a row of odd width runs on into the next row; with 8-bit
                            data one pixel per word. The first pixel is in D15:8 unless LSB_FIRST is set (guide,
@@ -5534,7 +5631,7 @@ mach_accel_in_fifo(mach_t *mach, svga_t *svga, ibm8514_t *dev, uint16_t port, in
                             mach_accel_start(mach->accel.cmd_type, 1, 1, -1, 0, svga, mach, dev);
                         }
                     } else {
-                        if ((mach->accel.cmd_type == 3) || (mach->accel.cmd_type == 4)) {
+                        if (mach->accel.cmd_type == 3) {
                             READ_PIXTRANS_WORD(dev->accel.cx, 0)
                         } else {
                             READ_PIXTRANS_WORD(dev->accel.dx, 0)
@@ -5957,7 +6054,7 @@ mach_accel_in_call(uint16_t port, mach_t *mach, svga_t *svga, ibm8514_t *dev, in
                 } else {
                     switch (mach->accel.cmd_type) {
                         case 2:
-                        case 5:
+                        case 4:
                             if ((dev->subsys_cntl & INT_GE_BSY) &&
                                 !(dev->subsys_stat & INT_GE_BSY) &&
                                 (dev->accel.dx >= clip_l) &&
@@ -5968,7 +6065,6 @@ mach_accel_in_call(uint16_t port, mach_t *mach, svga_t *svga, ibm8514_t *dev, in
                             break;
                         case 1:
                         case 3:
-                        case 4:
                             if ((dev->subsys_cntl & INT_GE_BSY) &&
                                 !(dev->subsys_stat & INT_GE_BSY) &&
                                 (dev->accel.cx >= clip_l) &&
@@ -6703,7 +6799,7 @@ mach32_writew_linear(uint32_t addr, uint16_t val, mach_t *mach)
     svga_t *svga = &mach->svga;
     ibm8514_t *dev = (ibm8514_t *) svga->dev8514;
 
-    cycles -= svga->monitor->mon_video_timing_write_w;
+    cycles -= video_timing_get(&svga->timing)->write_w;
     if (!dev->vram_512k_8514 && ((mach->accel.ext_ge_config & 0x30) == 0x00))
         addr <<= 1;
 
@@ -6731,7 +6827,7 @@ mach32_writel_linear(uint32_t addr, uint32_t val, mach_t *mach)
     svga_t *svga = &mach->svga;
     ibm8514_t *dev = (ibm8514_t *) svga->dev8514;
 
-    cycles -= svga->monitor->mon_video_timing_write_l;
+    cycles -= video_timing_get(&svga->timing)->write_l;
     if (!dev->vram_512k_8514 && ((mach->accel.ext_ge_config & 0x30) == 0x00))
         addr <<= 1;
 
@@ -6756,7 +6852,7 @@ mach32_read_common(uint32_t addr, mach_t *mach, svga_t *svga)
     ibm8514_t       *dev        = (ibm8514_t *) svga->dev8514;
     uint8_t          ret = 0x00;
 
-    cycles -= svga->monitor->mon_video_timing_read_b;
+    cycles -= video_timing_get(&svga->timing)->read_b;
     if (!dev->vram_512k_8514 && ((mach->accel.ext_ge_config & 0x30) == 0x00))
         addr <<= 1;
 
@@ -6792,7 +6888,7 @@ mach32_readw_linear(uint32_t addr, mach_t *mach)
     ibm8514_t       *dev        = (ibm8514_t *) svga->dev8514;
     uint16_t         ret;
 
-    cycles -= svga->monitor->mon_video_timing_read_w;
+    cycles -= video_timing_get(&svga->timing)->read_w;
     if (!dev->vram_512k_8514 && ((mach->accel.ext_ge_config & 0x30) == 0x00)) {
         addr <<= 1;
         addr &= svga->vram_mask;
@@ -6820,7 +6916,7 @@ mach32_readl_linear(uint32_t addr, mach_t *mach)
     ibm8514_t       *dev        = (ibm8514_t *) svga->dev8514;
     uint32_t         ret;
 
-    cycles -= svga->monitor->mon_video_timing_read_l;
+    cycles -= video_timing_get(&svga->timing)->read_l;
     if (!dev->vram_512k_8514 && ((mach->accel.ext_ge_config & 0x30) == 0x00)) {
         addr <<= 1;
         addr &= svga->vram_mask;
@@ -7101,6 +7197,10 @@ mach32_hwcursor_draw(svga_t *svga, int displine)
     int           y_pos;
     int           shift = 0;
 
+    /* The Mach32 cursor is available only on the accelerator output. */
+    if (!dev->on)
+        return;
+
     offset = svga->hwcursor_latch.x - svga->hwcursor_latch.xoff;
     if (!dev->vram_512k_8514 && ((mach->accel.ext_ge_config & 0x30) == 0x00))
         shift = 1;
@@ -7149,7 +7249,7 @@ mach32_hwcursor_draw(svga_t *svga, int displine)
 
             y_pos = displine;
             x_pos = offset + svga->x_add;
-            p     = buffer32->line[y_pos];
+            p     = svga->monitor->target_buffer->line[y_pos];
 
             if (offset >= svga->hwcursor_latch.x) {
                 mach_log(mach->log,"COMB=%d.\n", comb);
@@ -7553,11 +7653,8 @@ mach_mca_write(const uint16_t port, uint8_t val, void *priv)
     mach_log(mach->log,"[%04X]: MCA write port = %x, val = %02x, biosaddr = %05x.\n",
              CS, port & 7, mach->pos_regs[port & 7], (((mach->pos_regs[3] & 0x3e) << 0x0c) >> 1) + 0xc0000);
     mem_mapping_disable(&mach->bios_rom.mapping);
-    mem_mapping_disable(&mach->bios_rom2.mapping);
-    if (mach->pos_regs[2] & 0x01) {
+    if (mach->pos_regs[2] & 0x01)
         mem_mapping_enable(&mach->bios_rom.mapping);
-        mem_mapping_enable(&mach->bios_rom2.mapping);
-    }
 }
 
 static uint8_t
@@ -7580,6 +7677,69 @@ mach_mca_reset(void *priv)
     dev->on = 0;
     mach_mca_write(0x102, 0, mach);
     svga_set_poll(svga);
+}
+
+
+static uint8_t
+mach_eisa_in(uint16_t port, void *priv)
+{
+    mach_t *mach = (mach_t *) priv;
+    uint8_t ret = 0xff;
+
+    switch (port & 0xfff) {
+        case 0xc80:
+            ret = 0x06;
+            break;
+        case 0xc81:
+            ret = 0x89;
+            break;
+        case 0xc82:
+            ret = 0x44;
+            break;
+        case 0xc83:
+            ret = 0x01;
+            break;
+        case 0xc84:
+            ret = mach->setup_opt;
+            break;
+        case 0xc85:
+            ret = mach->rom_setup;
+            break;
+        default:
+            break;
+    }
+
+    return ret;
+}
+static void
+mach_eisa_out(uint16_t port, uint8_t val, void *priv)
+{
+    mach_t *mach = (mach_t *) priv;
+    uint8_t old = 0x00;
+
+    switch (port & 0xfff) {
+        case 0xc84:
+            mach->setup_opt = val;
+            break;
+        case 0xc85:
+            if (mach->setup_opt & 0x01) {
+                old = mach->rom_setup;
+                mach->rom_setup = val;
+                if ((val & 0x80) && !(old & 0x80))
+                    mem_mapping_enable(&mach->bios_rom.mapping);
+                else if (!(val & 0x80) && (old & 0x80))
+                    mem_mapping_disable(&mach->bios_rom.mapping);
+            }
+            break;
+        case 0xc86:
+            WRITE8(port & 0xfff, mach->accel.scratch0, val);
+            break;
+        case 0xc87:
+            WRITE8(port & 0xfff, mach->accel.scratch0, val);
+            break;
+        default:
+            break;
+    }
 }
 
 uint8_t
@@ -8091,11 +8251,11 @@ mach_disable_handlers(mach_t *mach)
         mem_mapping_disable(&mach->bios_rom.mapping);
 
     /* Save all the mappings and the timers because they are part of linked lists. */
-    reset_state->mmio_linear_mapping = mach->mmio_linear_mapping;
-    reset_state->svga.mapping        = mach->svga.mapping;
-    reset_state->bios_rom.mapping    = mach->bios_rom.mapping;
+    mach->reset_state->mmio_linear_mapping = mach->mmio_linear_mapping;
+    mach->reset_state->svga.mapping        = mach->svga.mapping;
+    mach->reset_state->bios_rom.mapping    = mach->bios_rom.mapping;
 
-    reset_state->svga.timer          = mach->svga.timer;
+    mach->reset_state->svga.timer          = mach->svga.timer;
 }
 
 static void
@@ -8105,7 +8265,7 @@ mach_reset(void *priv)
     svga_t *svga = &mach->svga;
     ibm8514_t *dev = (ibm8514_t *) svga->dev8514;
 
-    if (reset_state != NULL) {
+    if (mach->reset_state != NULL) {
         dev->on = 0;
         mach_disable_handlers(mach);
         mach->force_busy      = 0;
@@ -8118,9 +8278,9 @@ mach_reset(void *priv)
         mach->accel.src_reload = 1;
         mach->accel.clock_sel = 0x1c;
         if (mach->pci_bus)
-            reset_state->pci_slot = mach->pci_slot;
+            mach->reset_state->pci_slot = mach->pci_slot;
 
-        *mach = *reset_state;
+        *mach = *mach->reset_state;
     }
 }
 
@@ -8176,9 +8336,10 @@ mach8_init(const device_t *info)
     mach_t    *mach;
     svga_t    *svga;
     ibm8514_t *dev;
+    uint8_t    id[4];
+    uint8_t    slot = 0;
 
     mach             = calloc(1, sizeof(mach_t));
-    reset_state      = calloc(1, sizeof(mach_t));
 
     svga             = &mach->svga;
     dev              = (ibm8514_t *) calloc(1, sizeof(ibm8514_t));
@@ -8188,6 +8349,7 @@ mach8_init(const device_t *info)
     mach->pci_bus    = !!(info->flags & DEVICE_PCI);
     mach->vlb_bus    = !!(info->flags & DEVICE_VLB);
     mach->mca_bus    = !!(info->flags & DEVICE_MCA);
+    mach->eisa_bus   = !!(info->flags & DEVICE_EISA);
     dev->type        = info->flags;
     dev->local       = info->local & 0xff;
     mach->has_bios   = !(info->local & 0xff00);
@@ -8196,6 +8358,11 @@ mach8_init(const device_t *info)
                           (uint32_t) (info->local & 0xff0000);
 
     mach->ramdac_type = mach->pci_bus ? device_get_config_int("ramdac") : ATI_68875;
+    if (mach->eisa_bus) {
+        slot = (uint8_t) device_get_config_int("slot");
+        if (slot == 0)
+            slot = 1;
+    }
 
     if (ATI_MACH32) {
         if (mach->pci_bus) {
@@ -8212,14 +8379,20 @@ mach8_init(const device_t *info)
                      0xc0000, 0x8000, 0x7fff,
                      0, MEM_MAPPING_EXTERNAL);
         else if (mach->mca_bus) {
-            rom_init(&mach->bios_rom,
-                     BIOS_MACH32_MCA_ROM_PATH,
-                     0xc0000, 0x8000, 0x7fff,
-                     0, MEM_MAPPING_EXTERNAL);
-            rom_init(&mach->bios_rom2,
-                     BIOS_MACH32_MCA_ROM_PATH,
-                     0xc8000, 0x1000, 0x0fff,
-                     0x8000, MEM_MAPPING_EXTERNAL);
+            rom_init_interleaved(&mach->bios_rom,
+                                 BIOS_MACH32_MCA_EVEN_ROM_PATH,
+                                 BIOS_MACH32_MCA_ODD_ROM_PATH,
+                                 0xc0000, 0x10000, 0xffff,
+                                 0, MEM_MAPPING_EXTERNAL);
+            mach_rom_paging_init(mach);
+        } else if (mach->eisa_bus) {
+            mach->eisa_id_type = device_get_config_int("eisa_cfg_id");
+            rom_init_interleaved(&mach->bios_rom,
+                                 BIOS_MACH32_EISA_EVEN_ROM_PATH,
+                                 BIOS_MACH32_EISA_ODD_ROM_PATH,
+                                 0xc0000, 0x10000, 0xffff,
+                                 0, MEM_MAPPING_EXTERNAL);
+            mach_rom_paging_init(mach);
         } else {
             rom_init(&mach->bios_rom,
                      BIOS_MACH32_ISA_ROM_PATH,
@@ -8263,21 +8436,21 @@ mach8_init(const device_t *info)
         else
             svga->ramdac = device_add(&ati68875_ramdac_device);
         if (mach->vlb_bus) {
-            video_inform(VIDEO_FLAG_TYPE_8514, &timing_mach32_vlb);
+            video_inform_card(&svga->timing, &timing_mach32_vlb, VIDEO_FLAG_TYPE_8514, video_monitor_pending);
             if (!is486)
                 mach->config1 |= 0x0a;
             else
                 mach->config1 |= 0x0c;
             mach->config1 |= 0x0400;
         } else if (mach->mca_bus) {
-            video_inform(VIDEO_FLAG_TYPE_8514, &timing_mach32_mca);
+            video_inform_card(&svga->timing, &timing_mach32_mca, VIDEO_FLAG_TYPE_8514, video_monitor_pending);
             if (is286 && !is386)
                 mach->config1 |= 0x04;
             else
                 mach->config1 |= 0x06;
             mach->config1 |= 0x0400;
         } else if (mach->pci_bus) {
-            video_inform(VIDEO_FLAG_TYPE_8514, &timing_mach32_pci);
+            video_inform_card(&svga->timing, &timing_mach32_pci, VIDEO_FLAG_TYPE_8514, video_monitor_pending);
             mach->config1 |= 0x0e;
             if (mach->ramdac_type == ATI_68860)
                 mach->config1 |= 0x0a00;
@@ -8285,7 +8458,10 @@ mach8_init(const device_t *info)
                 mach->config1 |= 0x0400;
             mach->config2 |= 0x2000;
         } else {
-            video_inform(VIDEO_FLAG_TYPE_8514, &timing_gfxultra_isa);
+            video_inform_card(&svga->timing, &timing_gfxultra_isa, VIDEO_FLAG_TYPE_8514, video_monitor_pending);
+            if (mach->eisa_bus)
+                mach->config1 |= 0x02;
+
             mach->config1 |= 0x0400;
         }
         svga->clock_gen = device_add(&ati18811_1_mach32_vga_device);
@@ -8309,7 +8485,7 @@ mach8_init(const device_t *info)
         if (dev->vram_amount == 512)
             dev->vram_mask &= 0xfffffff7;
 
-        video_inform(VIDEO_FLAG_TYPE_8514, &timing_gfxultra_isa);
+        video_inform_card(&svga->timing, &timing_gfxultra_isa, VIDEO_FLAG_TYPE_8514, video_monitor_pending);
         mach->bus_width_8bit = device_get_config_int("bus_width");
         /* An 8-bit slot has no upper data lines, so a machine without a 16-bit bus forces JU1 to 8-bit. */
         if (!machine_has_bus(machine, MACHINE_BUS_ISA16))
@@ -8371,7 +8547,6 @@ mach8_init(const device_t *info)
         else if (mach->mca_bus) {
             ati_eeprom_load(&mach->eeprom, "mach32_mca.nvr", 1);
             mem_mapping_disable(&mach->bios_rom.mapping);
-            mem_mapping_disable(&mach->bios_rom2.mapping);
             mach->pos_regs[0] = 0x89;
             mach->pos_regs[1] = 0x80;
             mca_add(mach_mca_read, mach_mca_write, mach_mca_feedb, mach_mca_reset, mach);
@@ -8387,6 +8562,14 @@ mach8_init(const device_t *info)
             mach->pci_regs[0x30]            = 0x00;
             mach->pci_regs[0x32]            = 0x0c;
             mach->pci_regs[0x33]            = 0x00;
+        } else if (mach->eisa_bus) {
+            ati_eeprom_load(&mach->eeprom, "mach32_eisa.nvr", 1);
+            mach->slot = slot;
+            eisa_make_id(id, "ATI", (mach->eisa_id_type == ATI4400) ? 0x4400 : 0x4402, 0);
+            if (!eisa_add(mach->slot, id, mach_eisa_in, mach_eisa_out, mach_reset, mach)) {
+                free(mach);
+                return NULL;
+            }
         } else
             ati_eeprom_load(&mach->eeprom, "mach32.nvr", 1);
     } else
@@ -8399,7 +8582,8 @@ mach8_init(const device_t *info)
     for (int i = 0; i < 9; i++)
         mach->crt_valid[0][i] = 1;
 
-    *reset_state = *mach;
+    mach->reset_state = malloc(sizeof(*mach->reset_state));
+    *mach->reset_state = *mach;
 
     return mach;
 }
@@ -8465,9 +8649,15 @@ mach32_vlb_available(void)
 }
 
 static int
+mach32_eisa_available(void)
+{
+    return rom_present(BIOS_MACH32_EISA_EVEN_ROM_PATH) && rom_present(BIOS_MACH32_EISA_ODD_ROM_PATH);
+}
+
+static int
 mach32_mca_available(void)
 {
-    return rom_present(BIOS_MACH32_MCA_ROM_PATH);
+    return rom_present(BIOS_MACH32_MCA_EVEN_ROM_PATH) && rom_present(BIOS_MACH32_MCA_ODD_ROM_PATH);
 }
 
 static int
@@ -8487,6 +8677,9 @@ mach_close(void *priv)
         free(dev->vram);
         free(dev->changedvram);
 
+        if (mach->eisa_bus)
+            eisa_remove(mach->slot);
+
         free(dev);
 
         if (mach->log != NULL) {
@@ -8497,8 +8690,7 @@ mach_close(void *priv)
 
     svga_close(svga);
 
-    free(reset_state);
-    reset_state = NULL;
+    free(mach->reset_state);
 
     free(mach);
 }
@@ -8624,6 +8816,59 @@ static const device_config_t mach32_config[] = {
     { .name = "", .description = "", .type = CONFIG_END }
 };
 
+static const device_config_t mach32_eisa_config[] = {
+    {
+        .name           = "eisa_cfg_id",
+        .description    = "EISA configuration ID type",
+        .type           = CONFIG_SELECTION,
+        .default_string = NULL,
+        .default_int    = ATI4402,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = {
+            { .description = "!ATI4400", .value = ATI4400 },
+            { .description = "!ATI4402", .value = ATI4402 },
+            { .description = ""                      }
+        },
+        .bios           = { { 0 } }
+    },
+    {
+        .name           = "memory",
+        .description    = "Memory size",
+        .type           = CONFIG_SELECTION,
+        .default_string = NULL,
+        .default_int    = 2048,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = {
+            { .description = "512 KB", .value =  512 },
+            { .description = "1 MB",   .value = 1024 },
+            { .description = "2 MB",   .value = 2048 },
+            { .description = "4 MB",   .value = 4096 },
+            { .description = ""                      }
+        },
+        .bios           = { { 0 } }
+    },
+    {
+        .name           = "slot",
+        .description    = "EISA slot",
+        .type           = CONFIG_SELECTION,
+        .default_string = NULL,
+        .default_int    = 1,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = {
+            { .description = "Slot 1", .value = 1 },
+            { .description = "Slot 2", .value = 2 },
+            { .description = "Slot 3", .value = 3 },
+            { .description = "Slot 4", .value = 4 },
+            { .description = ""                   }
+        },
+        .bios           = { { 0 } }
+    },
+    { .name = "", .description = "", .type = CONFIG_END }
+};
+
 static const device_config_t mach32_pci_config[] = {
     {
         .name           = "ramdac",
@@ -8698,7 +8943,7 @@ static const device_config_t mach32_pci_onboard_config[] = {
 const device_t mach8_vga_isa_device = {
     .name          = "ATI Mach8 (ISA)",
     .internal_name = "mach8_vga_isa",
-    .flags         = DEVICE_ISA,
+    .flags         = DEVICE_ISA | DEVICE_ISA16,
     .local         = TYPE_MAX,
     .init          = mach8_init,
     .close         = mach_close,
@@ -8712,7 +8957,7 @@ const device_t mach8_vga_isa_device = {
 const device_t mach32_isa_device = {
     .name          = "ATI Mach32 (ISA)",
     .internal_name = "mach32_isa",
-    .flags         = DEVICE_ISA,
+    .flags         = DEVICE_ISA | DEVICE_ISA16,
     .local         = ATI_68800_TYPE,
     .init          = mach8_init,
     .close         = mach_close,
@@ -8749,6 +8994,20 @@ const device_t mach32_mca_device = {
     .speed_changed = mach_speed_changed,
     .force_redraw  = mach_force_redraw,
     .config        = mach32_config
+};
+
+const device_t mach32_eisa_device = {
+    .name          = "ATI Mach32 (EISA)",
+    .internal_name = "mach32_eisa",
+    .flags         = DEVICE_EISA,
+    .local         = ATI_68800_TYPE,
+    .init          = mach8_init,
+    .close         = mach_close,
+    .reset         = mach_reset,
+    .available     = mach32_eisa_available,
+    .speed_changed = mach_speed_changed,
+    .force_redraw  = mach_force_redraw,
+    .config        = mach32_eisa_config
 };
 
 const device_t mach32_pci_device = {

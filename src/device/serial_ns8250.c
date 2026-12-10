@@ -98,6 +98,17 @@ serial_reset_port(serial_t *dev)
         dev->ep.be->control(dev->ep.be->priv, (dev->mctrl & 0x03) | (dev->lcr & 0x40));
 }
 
+/* Tell the backend the character format the guest programmed. */
+static void
+serial_push_format(serial_t *dev)
+{
+    double ddlab = (dev->dlab != 0x0000) ? (double) dev->dlab : 65536.0;
+
+    if ((dev->ep.be != NULL) && (dev->ep.be->set_format != NULL) && (dev->clock_src > 0.0))
+        dev->ep.be->set_format(dev->ep.be->priv, (int) (dev->clock_src / (16.0 * ddlab)),
+                            (dev->lcr & 0x03) + 5, (dev->lcr >> 3) & 0x7, !!(dev->lcr & 0x04) + 1);
+}
+
 void
 serial_transmit_period(serial_t *dev)
 {
@@ -113,9 +124,7 @@ serial_transmit_period(serial_t *dev)
     if ((dev->ep.be != NULL) && (dev->ep.be->transmit_period != NULL))
         dev->ep.be->transmit_period(dev->ep.be->priv, dev->transmit_period);
 
-    if ((dev->ep.be != NULL) && (dev->ep.be->set_format != NULL))
-        dev->ep.be->set_format(dev->ep.be->priv, (int) (dev->clock_src / (16.0 * ddlab)),
-                            (dev->lcr & 0x03) + 5, (dev->lcr >> 3) & 0x7, !!(dev->lcr & 0x04) + 1);
+    serial_push_format(dev);
 }
 
 void
@@ -218,6 +227,26 @@ serial_receive_period(const serial_t *dev)
     return dev->rx_period ? dev->rx_period : dev->transmit_period;
 }
 
+/* Take the modem status lines from what is plugged into the port, and latch
+   the delta bits of the ones that changed. */
+static void
+serial_poll_status(serial_t *dev)
+{
+    uint8_t  prev_msr = dev->msr;
+    uint32_t flags    = dev->ep.be->status(dev->ep.be->priv);
+    uint8_t  mask     = CHAR_COM_CTS | CHAR_COM_DSR | CHAR_COM_RI | CHAR_COM_DCD;
+
+    dev->msr = (dev->msr & ~mask) | (flags & mask);
+    mask &= ~CHAR_COM_RI;
+    dev->msr |= ((prev_msr & mask) ^ (dev->msr & mask)) >> 4;
+    if ((prev_msr & CHAR_COM_RI) && !(dev->msr & CHAR_COM_RI))
+        dev->msr |= CHAR_COM_RI >> 4;
+    if (dev->msr & 0x0f) {
+        dev->int_status |= SERIAL_INT_MSR;
+        serial_update_ints(dev);
+    }
+}
+
 static void
 serial_receive_timer(void *priv)
 {
@@ -239,20 +268,8 @@ serial_receive_timer(void *priv)
     /* The modem status lines do not change thousands of times a second, and
        querying them is not free on every host. */
     dev->status_divider++;
-    if ((dev->ep.be != NULL) && (dev->ep.be->status != NULL) && !(dev->status_divider & 0x3f)) {
-        uint8_t prev_msr = dev->msr;
-        uint32_t flags = dev->ep.be->status(dev->ep.be->priv);
-        uint8_t mask = CHAR_COM_CTS | CHAR_COM_DSR | CHAR_COM_RI | CHAR_COM_DCD;
-        dev->msr = (dev->msr & ~mask) | (flags & mask);
-        mask &= ~CHAR_COM_RI;
-        dev->msr |= ((prev_msr & mask) ^ (dev->msr & mask)) >> 4;
-        if ((prev_msr & CHAR_COM_RI) && !(dev->msr & CHAR_COM_RI))
-            dev->msr |= CHAR_COM_RI >> 4;
-        if (dev->msr & 0x0f) {
-            dev->int_status |= SERIAL_INT_MSR;
-            serial_update_ints(dev);
-        }
-    }
+    if ((dev->ep.be != NULL) && (dev->ep.be->status != NULL) && !(dev->status_divider & 0x3f))
+        serial_poll_status(dev);
 
     if (dev->fifo_enabled) {
         /* FIFO mode. */
@@ -795,6 +812,12 @@ serial_write(uint16_t addr, uint8_t val, void *priv)
                     serial_update_ints(dev);
                 }
             }
+            /* What is plugged in answers a change of DTR or RTS at once: a
+               wrap plug ties them straight to the modem status inputs, and
+               IBM's diagnostics read the MSR right after writing the MCR. */
+            if (!(val & 0x10) && ((old ^ val) & 0x03) && (dev->ep.be != NULL) &&
+                (dev->ep.be->control != NULL) && (dev->ep.be->status != NULL))
+                serial_poll_status(dev);
             break;
         case 5:
             dev->lsr = (dev->lsr & 0xe0) | (val & 0x1f);
@@ -1109,6 +1132,10 @@ serial_backend_changed(void *priv)
 
     if ((dev->ep.be != NULL) && (dev->ep.be->control != NULL))
         dev->ep.be->control(dev->ep.be->priv, (dev->mctrl & 0x03) | (dev->lcr & 0x40));
+
+    /* A backend attached after the guest set the port up (a hot-plugged
+       device, or one whose chip came first) still needs the format. */
+    serial_push_format(dev);
 }
 
 /* A device backend is attached when any of its callbacks is present. */

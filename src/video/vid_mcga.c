@@ -40,7 +40,6 @@
 #include <86box/video.h>
 #include <86box/vid_mcga.h>
 #include "cpu.h"
-#include "808x_marty_86box.h"
 
 
 #define MCGA_VRAM_SIZE      0x10000
@@ -96,6 +95,7 @@ static const video_timings_t mcga_lcd_timings = {
 #define MCGA_CGA_80COL      0x01
 
 typedef struct mcga_t {
+    struct monitor_t *monitor;
     uint8_t *vram;
     uint8_t *font_ram;
 
@@ -118,6 +118,7 @@ typedef struct mcga_t {
     uint8_t linepos;
     uint8_t font_pending;
     uint8_t irq_latch;
+    uint8_t mono;
     uint8_t lcd;
     uint8_t lcd_set;
     uint8_t lcd_index;
@@ -149,7 +150,7 @@ typedef struct mcga_t {
 #define MCGA_PICTURE_ROW(dev, y) ((y) + (dev)->lcd_top)
 #define MCGA_LINE(dev, y) ((dev)->lcd ? \
     ((dev)->lcd_picture + ((size_t) MCGA_PICTURE_ROW(dev, y) * MCGA_LCD_WIDTH)) : \
-    buffer32->line[y])
+    (dev)->monitor->target_buffer->line[y])
 
 static const video_timings_t mcga_timings = {
     .type    = VIDEO_ISA,
@@ -423,7 +424,15 @@ mcga_rebuild_color(mcga_t *dev, uint8_t index)
                                    video_6to8[dev->dac[index][2] & 0x3f]);
 
     if (!dev->lcd) {
-        dev->palette[index] = col;
+        /* The monochrome display is driven from pin 4 (green) alone
+           (Technical Reference, 1-38), so it shows the green level as
+           one of 64 shades of gray. */
+        if (dev->mono) {
+            const uint8_t gray = video_6to8[dev->dac[index][1] & 0x3f];
+
+            dev->palette[index] = makecol32(gray, gray, gray);
+        } else
+            dev->palette[index] = col;
         return;
     }
 
@@ -581,7 +590,10 @@ mcga_io_read(uint16_t addr, void *priv)
             else if (dev->crtcreg == 0x11)
                 ret = (dev->crtc[0x11] & 0xbf) | (dev->irq_latch ? 0x40 : 0x00);
             else if ((dev->crtcreg == 0x12) && (dev->crtc[0x11] & 0x80))
-                ret = 0x02; /* Analog color display. */
+                /* Display Sense: monitor sense 1 and 0 read 01 for the
+                   analog monochrome display and 10 for the analog color
+                   display (Technical Reference, 1-52). */
+                ret = dev->mono ? 0x01 : 0x02;
             else if (dev->crtcreg < MCGA_CRTC_REGS)
                 ret = dev->crtc[dev->crtcreg];
             else
@@ -1014,12 +1026,12 @@ mcga_lcd_present(mcga_t *dev)
 
     mcga_lcd_build_response(dev, mcga_lcd_step(dev));
 
-    video_wait_for_buffer();
+    video_wait_for_buffer_monitor(dev->monitor);
 
     for (int y = 0; y < MCGA_LCD_HEIGHT; y++) {
         const uint32_t *picture = dev->lcd_picture + ((size_t) y * MCGA_LCD_WIDTH);
         uint8_t        *level   = &dev->lcd_level[(size_t) y * MCGA_LCD_WIDTH];
-        uint32_t       *line    = buffer32->line[y];
+        uint32_t       *line    = dev->monitor->target_buffer->line[y];
 
         for (int x = 0; x < MCGA_LCD_WIDTH; x++) {
             const unsigned target = (picture[x] != off) + (picture[x] == on);
@@ -1030,20 +1042,20 @@ mcga_lcd_present(mcga_t *dev)
         }
     }
 
-    if ((xsize != MCGA_LCD_WIDTH) || (ysize != MCGA_LCD_HEIGHT) || video_force_resize_get()) {
-        xsize = MCGA_LCD_WIDTH;
-        ysize = MCGA_LCD_HEIGHT;
-        set_screen_size(MCGA_LCD_WIDTH, MCGA_LCD_HEIGHT);
-        video_force_resize_set(0);
+    if ((dev->monitor->mon_xsize != MCGA_LCD_WIDTH) || (dev->monitor->mon_ysize != MCGA_LCD_HEIGHT) || video_force_resize_get_monitor(dev->monitor)) {
+        dev->monitor->mon_xsize = MCGA_LCD_WIDTH;
+        dev->monitor->mon_ysize = MCGA_LCD_HEIGHT;
+        set_screen_size_monitor(MCGA_LCD_WIDTH, MCGA_LCD_HEIGHT, dev->monitor);
+        video_force_resize_set_monitor(0, dev->monitor);
     }
 
-    video_blit_memtoscreen(0, 0, MCGA_LCD_WIDTH, MCGA_LCD_HEIGHT);
+    video_blit_memtoscreen_monitor(0, 0, MCGA_LCD_WIDTH, MCGA_LCD_HEIGHT, dev->monitor);
     frames++;
 
     /* The panel is a 640x480 display in every mode. */
-    video_res_x = MCGA_LCD_WIDTH;
-    video_res_y = MCGA_LCD_HEIGHT;
-    video_bpp   = (mcga_mode(dev) == MCGA_MODE_CGA4) ? 2 : 1;
+    dev->monitor->mon_res_x = MCGA_LCD_WIDTH;
+    dev->monitor->mon_res_y = MCGA_LCD_HEIGHT;
+    dev->monitor->mon_bpp   = (mcga_mode(dev) == MCGA_MODE_CGA4) ? 2 : 1;
 }
 
 static void
@@ -1060,24 +1072,24 @@ mcga_present(mcga_t *dev)
     const int width  = mcga_width(dev);
     const int height = mcga_height(dev);
 
-    if ((xsize != width) || (ysize != height) || video_force_resize_get()) {
-        xsize = width;
-        ysize = height;
-        set_screen_size(width, height);
-        video_force_resize_set(0);
+    if ((dev->monitor->mon_xsize != width) || (dev->monitor->mon_ysize != height) || video_force_resize_get_monitor(dev->monitor)) {
+        dev->monitor->mon_xsize = width;
+        dev->monitor->mon_ysize = height;
+        set_screen_size_monitor(width, height, dev->monitor);
+        video_force_resize_set_monitor(0, dev->monitor);
     }
 
-    video_blit_memtoscreen(0, 0, width, height);
+    video_blit_memtoscreen_monitor(0, 0, width, height, dev->monitor);
     frames++;
 
-    video_res_x = width;
-    video_res_y = (mcga_mode(dev) == MCGA_MODE_11) ? 480 :
+    dev->monitor->mon_res_x = width;
+    dev->monitor->mon_res_y = (mcga_mode(dev) == MCGA_MODE_11) ? 480 :
                   ((mcga_mode(dev) == MCGA_MODE_TEXT) ? 25 : 200);
-    video_bpp = (mcga_mode(dev) == MCGA_MODE_TEXT) ? 0 :
+    dev->monitor->mon_bpp = (mcga_mode(dev) == MCGA_MODE_TEXT) ? 0 :
                 ((mcga_mode(dev) == MCGA_MODE_CGA4) ? 2 :
                  ((mcga_mode(dev) == MCGA_MODE_13) ? 8 : 1));
     if (mcga_mode(dev) == MCGA_MODE_TEXT)
-        video_res_x = (dev->cga_mode & MCGA_CGA_80COL) ? 80 : 40;
+        dev->monitor->mon_res_x = (dev->cga_mode & MCGA_CGA_80COL) ? 80 : 40;
 }
 
 static void
@@ -1096,7 +1108,7 @@ mcga_poll(void *priv)
                 /* The panel composes from its own picture buffer, so the
                    mode's rendering never touches the frame it presents. */
                 if (!dev->lcd)
-                    video_wait_for_buffer();
+                    video_wait_for_buffer_monitor(dev->monitor);
             }
 
             /* Only the picture is rendered here; everything the picture does
@@ -1106,19 +1118,19 @@ mcga_poll(void *priv)
             if ((y >= 0) && (y < content) &&
                 ((y + dev->lcd_top) < MCGA_LCD_HEIGHT)) {
                 mcga_render_line(dev, y);
-                video_lightpen_check_trigger_strobe(0, y, 0, 0, 1. / (VGACONST1 / (cpuclock * (double) (1ULL << 32))), monitor_index_global);
+                video_lightpen_check_trigger_strobe(0, y, 0, 0, 1. / (VGACONST1 / (cpuclock * (double) (1ULL << 32))), dev->monitor);
             }
         }
         return;
     }
 
-    video_lightpen_hsync();
+    video_lightpen_hsync(dev->monitor);
     timer_advance_u64(&dev->timer, dev->disp_off_time);
     dev->linepos = 0;
     dev->displine++;
 
     if (dev->displine == mcga_vsync_start(dev)) {
-        video_lightpen_vsync();
+        video_lightpen_vsync(dev->monitor);
         if (dev->font_pending)
             mcga_load_font(dev);
 
@@ -1181,9 +1193,12 @@ mcga_reset(void *priv)
     dev->crtc[0x01] = 0x27;
     dev->crtc[0x02] = 0x2a;
     dev->crtc[0x03] = 0x26;
-    dev->crtc[0x04] = 0x80;
+    /* The 400-line values of the BIOS initialization table (Technical
+       Reference, 1-62): 449 lines in all, vertical sync on line 412. */
+    dev->crtc[0x04] = 0xb0;
+    dev->crtc[0x05] = 0x0d;
     dev->crtc[0x06] = 0x8f;
-    dev->crtc[0x07] = 0x98;
+    dev->crtc[0x07] = 0x9b;
     dev->crtc[0x09] = 0x07;
     dev->crtc[0x0a] = 0x06;
     dev->crtc[0x0b] = 0x07;
@@ -1231,6 +1246,7 @@ static void *
 mcga_init(UNUSED(const device_t *info))
 {
     mcga_t *dev = (mcga_t *) calloc(1, sizeof(mcga_t));
+    dev->monitor = video_monitor_pending;
 
     dev->vram     = (uint8_t *) calloc(1, MCGA_VRAM_SIZE);
     dev->font_ram = (uint8_t *) calloc(1, MCGA_FONT_RAM_SIZE);
@@ -1249,13 +1265,13 @@ mcga_init(UNUSED(const device_t *info))
                     mcga_mem_write, mcga_mem_writew, mcga_mem_writel,
                     NULL, MEM_MAPPING_EXTERNAL, dev);
 
-    video_inform(VIDEO_FLAG_TYPE_SPECIAL, &mcga_timings);
+    video_inform_card(NULL, &mcga_timings, VIDEO_FLAG_TYPE_SPECIAL, dev->monitor);
     mcga_reset(dev);
 
     dev->enabled = 0;
     mcga_set_enabled(dev, 1);
 
-    overscan_x = overscan_y = 0;
+    dev->monitor->mon_overscan_x = dev->monitor->mon_overscan_y = 0;
 
     return dev;
 }
@@ -1280,18 +1296,57 @@ mcga_close(void *priv)
     free(dev);
 }
 
+/*
+ * The display on the 14-pin connector: a color one, as built into the
+ * 8525-004 or an 8512 or 8513, or a monochrome one, as built into the
+ * 8525-001 or an 8503. The BIOS reads which through the Display Sense
+ * register and sets up the palette to match.
+ */
+static const device_config_t mcga_config[] = {
+    // clang-format off
+    {
+        .name           = "monitor",
+        .description    = "Monitor type",
+        .type           = CONFIG_SELECTION,
+        .default_string = NULL,
+        .default_int    = 0,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = {
+            { .description = "IBM 8512/13 (640x480, Color)",      .value = 0 },
+            { .description = "IBM 8503 (640x480, Monochrome)",   .value = 1 },
+            { .description = "" }
+        },
+        .bios           = { { 0 } }
+    },
+    { .name = "", .description = "", .type = CONFIG_END }
+    // clang-format on
+};
+
+static void *
+mcga_crt_init(const device_t *info)
+{
+    mcga_t *dev = (mcga_t *) mcga_init(info);
+
+    dev->mono = !!device_get_config_int("monitor");
+    for (unsigned index = 0; index < 256; index++)
+        mcga_rebuild_color(dev, (uint8_t) index);
+
+    return dev;
+}
+
 const device_t mcga_device = {
     .name          = "IBM PS/2 Model 25 MCGA",
     .internal_name = "ibm_ps2_m25_mcga",
     .flags         = DEVICE_ISA | DEVICE_ONBOARD,
     .local         = 0,
-    .init          = mcga_init,
+    .init          = mcga_crt_init,
     .close         = mcga_close,
     .reset         = mcga_reset,
     .available     = NULL,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = NULL
+    .config        = mcga_config
 };
 
 /*
@@ -1326,7 +1381,7 @@ ibm7690_video_init(const device_t *info)
 {
     mcga_t *dev = (mcga_t *) mcga_init(info);
 
-    video_inform(VIDEO_FLAG_TYPE_SPECIAL, &mcga_lcd_timings);
+    video_inform_card(NULL, &mcga_lcd_timings, VIDEO_FLAG_TYPE_SPECIAL, dev->monitor);
     mcga_set_lcd(dev, device_get_config_int("display"));
 
     return dev;

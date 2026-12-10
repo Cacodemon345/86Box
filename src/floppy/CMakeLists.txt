@@ -27,16 +27,21 @@ add_library(fdd OBJECT
     fdc_qd6500.c
     fdc_pii15xb.c
     fdd.c
-    fdd_folder.c
-    vendor/fatfs/ff.c
-    vendor/fatfs/ffunicode.c
     fdi2raw.c
     fdd_common.c
     fdd_86f.c
     fdd_fdi.c
     fdd_imd.c
+    # Japanese D88/D77 sector image container
+    fdd_d88.c
     fdd_img.c
+    fdd_kryoflux.c
     fdd_pcjs.c
+    fdd_pce_common.c
+    fdd_pfi.c
+    fdd_pri.c
+    fdd_psi.c
+    fdd_scp.c
     fdd_mfm.c
     fdd_td0.c
     fdd_tape.c

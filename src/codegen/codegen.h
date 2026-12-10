@@ -53,6 +53,10 @@ typedef struct codeblock_t {
 
     uint64_t  page_mask, page_mask2;
     uint64_t *dirty_mask, *dirty_mask2;
+    /*While the current code has the entry check (CODEBLOCK_CHECKED): the
+      two dirty words of its chunks, which writes still set and the link
+      routine tests with page_mask and page_mask2; otherwise NULL*/
+    uint64_t *chk_dirty;
 
     /*Previous and next pointers, for the codeblock list associated with
       each physical page. Two sets of pointers, as a codeblock can be
@@ -83,6 +87,19 @@ typedef struct codeblock_t {
       rewritten often does not keep other code on its page from compiling.*/
     uint8_t  smc_strikes;
     uint64_t smc_cooldown_until;
+
+    /*A second link for each of the two page lists: to the page's blocks
+      whose dirty test reads the dirty bits of the same 64-byte chunk
+      (chunk_key), or to the page's other blocks (chunk_key 64), so that a
+      flush visits only the blocks over dirty chunks. chunk_lists is the
+      page's entry in the table of those lists. list_stamp grows with every
+      listing: the page lists, filled at the head, are in falling list_stamp
+      order.*/
+    uint32_t chunk_prev, chunk_next;
+    uint32_t chunk_prev_2, chunk_next_2;
+    uint32_t chunk_lists, chunk_lists_2;
+    uint8_t  chunk_key, chunk_key_2;
+    uint64_t list_stamp;
 } codeblock_t;
 
 /*Keep the cutoff below the measured break-even point for fragmented SMC
@@ -126,6 +143,10 @@ extern uint8_t codegen_peekb(uint32_t addr);
 #define CODEBLOCK_NO_IMMEDIATES 0x80
 /*Code block is on the block list of its first page*/
 #define CODEBLOCK_IN_PAGE_LIST 0x100
+/*Code block is compiled with an entry check: while its current code has one,
+  writes do not mark it and the check compares its bytes with memory on every
+  entry instead (CODEGEN_BACKEND_HAS_ENTRY_CHECK)*/
+#define CODEBLOCK_CHECKED 0x200
 
 #define BLOCK_PC_INVALID        0xffffffff
 
@@ -382,6 +403,8 @@ extern void codegen_block_start_recompile(codeblock_t *block);
 extern void codegen_block_end_recompile(codeblock_t *block);
 extern int  codegen_block_restore_version(codeblock_t *block);
 extern void codegen_block_version_check_ins(uint32_t addr);
+extern int  codegen_block_check(codeblock_t *block);
+extern int  codegen_block_put_back(codeblock_t *block);
 extern void codegen_block_end(void);
 extern void codegen_delete_block(codeblock_t *block);
 extern void codegen_generate_call(uint8_t opcode, OpFn op, uint32_t fetchdat, uint32_t new_pc, uint32_t old_pc);
@@ -396,6 +419,25 @@ extern void codegen_check_seg_write(codeblock_t *block, struct ir_data_t *ir, x8
 extern void codegen_check_regs(void);
 
 extern int codegen_purge_purgable_list(void);
+
+/*The entry check the backend puts in front of the block being compiled: the
+  two dirty words of the block's chunks, dirty[0] and dirty[1], tested with
+  dirty_bits[0] and dirty_bits[1] (written since: as a block marked by writes
+  and dirty, it goes to the C loop); then nr words of its two chunks, at their
+  host address in the mapping exec (as read from exec_slot) plus offset, each
+  compared as (word ^ chk[2n]) & chk[2n + 1], word[n] words from that address.
+  nr 0 is no check.*/
+typedef struct codegen_entry_check_t {
+    const uint64_t *dirty;
+    uint64_t        dirty_bits[2];
+    uint8_t       **exec_slot;
+    const uint8_t  *exec;
+    uint32_t        offset;
+    int             nr;
+    const uint8_t  *word;
+    const uint64_t *chk;
+} codegen_entry_check_t;
+extern codegen_entry_check_t codegen_entry_check;
 /*Delete a random code block to free memory. This is obviously quite expensive, and
   will only be called when the allocator is out of memory*/
 extern void codegen_delete_random_block(int required_mem_block);
@@ -415,15 +457,51 @@ extern void (*codegen_timing_block_start)(void);
 extern void (*codegen_timing_block_end)(void);
 extern int (*codegen_timing_jump_cycles)(void);
 
+/*The AMD-K5's branch prediction tags: one per 16-byte half of an
+  instruction cache line, kept across blocks like the cache they live in*/
+#define CODEGEN_TIMING_K5_HALVES 1024
+
+typedef struct codegen_timing_k5_pred_t {
+    uint32_t start;   /*the branch's first byte*/
+    int      result;  /*-1 until its group is flushed*/
+    int      deficit; /*-1 until its successor dispatched*/
+} codegen_timing_k5_pred_t;
+
+typedef struct codegen_timing_k5_tag_t {
+    uint32_t                 half; /*address >> 4, so another line at the index is fresh*/
+    int                      valid;
+    int                      charged;
+    codegen_timing_k5_pred_t pred;
+} codegen_timing_k5_tag_t;
+
 /*What a model's block start keeps from the block before*/
 typedef struct codegen_timing_state_t {
     uint32_t regmask_modified;
     int      fpu_latency;
     int      fpu_st_latency[8];
+    /*The K5 model's only; no other model reads or writes these. k5_await
+      is -1 for none, CODEGEN_TIMING_K5_HALVES for k5_first, else the index
+      of the tag whose prediction it is*/
+    codegen_timing_k5_tag_t  k5_half_tag[CODEGEN_TIMING_K5_HALVES];
+    codegen_timing_k5_pred_t k5_first;
+    int                      k5_first_valid;
+    int                      k5_await;
 } codegen_timing_state_t;
 
 extern void (*codegen_timing_save)(codegen_timing_state_t *state);
 extern void (*codegen_timing_load)(const codegen_timing_state_t *state);
+
+/*Set by a timing model's opcode hook: bit n when the charge it gave depends on
+  the value of byte n counted from fetchdat's first byte (a displacement, an
+  immediate), not only on its length; past fetchdat's own bytes too, for one
+  the model read from the code. A block that reads its immediates from RAM
+  (CODEBLOCK_NO_IMMEDIATES) still marks such bytes as code, so a rewrite of
+  them compiles the block again and prices the new value. Copied, with the
+  address of fetchdat's first byte, into codegen_op_priced and
+  codegen_op_priced_pc as the instruction is compiled*/
+extern uint8_t  codegen_timing_priced;
+extern uint8_t  codegen_op_priced;
+extern uint32_t codegen_op_priced_pc;
 
 typedef struct codegen_timing_t {
     void (*start)(void);
@@ -444,6 +522,10 @@ extern codegen_timing_t codegen_timing_486;
 extern codegen_timing_t codegen_timing_winchip;
 extern codegen_timing_t codegen_timing_winchip2;
 extern codegen_timing_t codegen_timing_k5;
+/* Zero times an SSA/5 (CPUID model 0), one a 5k86 (models 1, 2 and 3). Set
+   where the K5 timing model is selected; the two generations differ by more
+   than a clock speed. */
+extern int              k5_model_1_2;
 extern codegen_timing_t codegen_timing_k6;
 extern codegen_timing_t codegen_timing_p6;
 

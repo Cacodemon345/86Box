@@ -114,6 +114,9 @@ int (*codegen_timing_jump_cycles)(void);
 void (*codegen_timing_save)(codegen_timing_state_t *state);
 void (*codegen_timing_load)(const codegen_timing_state_t *state);
 
+uint8_t  codegen_op_priced;
+uint32_t codegen_op_priced_pc;
+
 void
 codegen_timing_set(codegen_timing_t *timing)
 {
@@ -781,6 +784,44 @@ codegen_exit_cycles(int held)
         add -= codegen_timing_jump_cycles();
 
     return add;
+}
+
+static int exit_end_first = -1;
+static int exit_end_last;
+static int exit_end_held;
+
+void
+codegen_exit_end_charge_begin(ir_data_t *ir)
+{
+    exit_end_first = ir->wr_pos;
+    exit_end_last  = ir->wr_pos;
+    exit_end_held  = codegen_timing_jump_cycles ? codegen_timing_jump_cycles() : 0;
+}
+
+void
+codegen_exit_end_charge_end(ir_data_t *ir)
+{
+    exit_end_last = ir->wr_pos;
+}
+
+/* drain = the cycles the timing model's block end added */
+void
+codegen_exit_end_charge_apply(ir_data_t *ir, int drain)
+{
+    if (exit_end_first >= 0) {
+        for (int c = exit_end_first; c < exit_end_last; c++) {
+            if (uop_type_can_fault(ir->uops[c].type))
+                ir->uops[c].imm_data2 += exit_end_held - drain;
+        }
+    }
+    exit_end_first = -1;
+}
+
+/* At every block start (codegen_ir_init) */
+void
+codegen_exit_end_charge_clear(void)
+{
+    exit_end_first = -1;
 }
 
 void
@@ -1638,9 +1679,12 @@ generate_call:
 
     /*An instruction behind a LOCK it can't take is a hand-over, which no
       unrolled copy repeats, so its event is not replayed*/
-    codegen_timing_peek = lock_illegal;
+    codegen_timing_peek   = lock_illegal;
+    codegen_timing_priced = 0;
     codegen_timing_opcode(opcode, fetchdat, op_32, op_pc);
-    codegen_timing_peek = 0;
+    codegen_timing_peek  = 0;
+    codegen_op_priced    = codegen_timing_priced;
+    codegen_op_priced_pc = cs + fetchdat_pc;
     codegen_accumulate_record(ACC_OPCODE, 0, opcode, fetchdat, op_32, op_pc);
 
     codegen_accumulate_timing(ir);
@@ -1962,6 +2006,14 @@ codegen_skip:
       left (exec386_dynarec_dyn)*/
     if (cpu_debug_regs_486)
         uop_CALL_FUNC(ir, dynarec_rf_after_op);
+    /*An IN, OUT or string I/O handler can remap either page of this block
+      and delete it. Leave at its next PC, including after a linked entry.*/
+    if (((op_table == x86_dynarec_opcodes) && ((opcode & 0xf4) == 0xe4)) ||
+        (((opcode & 0xfc) == 0x6c) &&
+         ((op_table == x86_dynarec_opcodes) || (op_table == x86_dynarec_opcodes_REPE) || (op_table == x86_dynarec_opcodes_REPNE)))) {
+        uop_MOV_REG_PTR(ir, IREG_temp0, &block->valid);
+        uop_CMP_IMM_JZ(ir, IREG_temp0, 0, codegen_exit_rout);
+    }
     /*Nor are the tags known after any interpreted instruction: an x87 one
       can load them, and any can reach a reset through its I/O*/
     codegen_fpu_tag_valid = 0;
@@ -2012,6 +2064,13 @@ codegen_skip:
            lies past them itself: neither walks here */
         codegen_fetch_walk_off = 1;
         codegen_mark_code_present(block, cs + fetchdat_pc, fetch_len);
+        /* A byte past them that the timing model priced by its value is
+           code too, so a rewrite of it prices the instruction again. The op
+           reads it itself, if at all */
+        for (int c = fetch_len; c < 8; c++) {
+            if (codegen_op_priced & (1 << c))
+                codegen_mark_code_present(block, cs + fetchdat_pc + c, 1);
+        }
         codegen_fetch_walk_off = 0;
     }
 

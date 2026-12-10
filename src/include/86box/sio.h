@@ -127,6 +127,7 @@ extern const device_t pc87310_device;
 #define PCX730X_CHIP_ID      0x000ff
 
 #define PCX730X_AMI          0x00200    /* AMI '5' Megakey KBC firmware. */
+#define PCX730X_AMI_ROM           0x00900    /* ROM-backed AMI 8042, configured ROM. */
 #define PCX730X_PHOENIX_42   0x00500    /* Phoenix Multikey/42 1.37 KBC firmware. */
 #define PCX730X_PHOENIX_42I  0x00700    /* Phoenix Multikey/42i 4.16 KBC firmware. */
 #define PCX730X_KBC          0x00f00
@@ -235,6 +236,8 @@ extern void w83877_in530_master_reset(void);
 #define W83977_UART_FORCE_SEC 0x01000000
 #define W83977_LPT_FORCE_SEC  0x02000000
 #define W83977_SECONDARY      0x04000000    /* Second Super I/O after another vendor's chip: no FDC, NVR or KBC. */
+#define W83977_PANSWOUT_LID   0x08000000    /* PANSWOUT# (keyboard/mouse wake-up) drives the south bridge's LID input. */
+#define W83977_PANSWOUT_PWRBTN 0x10000000   /* PANSWOUT# drives the south bridge's power button input (PWRBTN#). */
 
 extern const device_t w83977_device;
 

@@ -53,23 +53,14 @@ static const device_config_t ibmat_config[] = {
         .name           = "bios",
         .description    = "BIOS Version",
         .type           = CONFIG_BIOS,
-        .default_string = "ibm5170_111585",
+        .default_string = "ibm5170_111585_alt",
         .default_int    = 0,
         .file_filter    = NULL,
         .spinner        = { 0 },
         .selection      = { { 0 } },
         .bios           = {
             {
-                .name          = "IBM BIOS - Revision 62X082x (11/15/85)",
-                .internal_name = "ibm5170_111585",
-                .bios_type     = BIOS_NORMAL,
-                .files_no      = 2,
-                .local         = 0,
-                .size          = 65536,
-                .files         = { "roms/machines/ibmat/BIOS_5170_15NOV85_U27.BIN", "roms/machines/ibmat/BIOS_5170_15NOV85_U47.BIN", "" }
-            },
-            {
-                .name          = "IBM BIOS - Revision 61X9266 (11/15/85, alternate)",
+                .name          = "IBM BIOS - Revision 61X926x (11/15/85, EPROM)",
                 .internal_name = "ibm5170_111585_alt",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 2,
@@ -78,7 +69,16 @@ static const device_config_t ibmat_config[] = {
                 .files         = { "roms/machines/ibmat/BIOS_5170_15NOV85_U27_61X9266.BIN", "roms/machines/ibmat/BIOS_5170_15NOV85_U47_61X9265.BIN", "" }
             },
             {
-                .name          = "IBM BIOS - Revision 648009x (06/10/85)",
+                .name          = "IBM BIOS - Revision 62X082x (11/15/85, masked)",
+                .internal_name = "ibm5170_111585",
+                .bios_type     = BIOS_NORMAL,
+                .files_no      = 2,
+                .local         = 0,
+                .size          = 65536,
+                .files         = { "roms/machines/ibmat/BIOS_5170_15NOV85_U27.BIN", "roms/machines/ibmat/BIOS_5170_15NOV85_U47.BIN", "" }
+            },
+            {
+                .name          = "IBM BIOS - Revision 648009x (06/10/85, masked)",
                 .internal_name = "ibm5170_061085",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 2,
@@ -87,7 +87,7 @@ static const device_config_t ibmat_config[] = {
                 .files         = { "roms/machines/ibmat/BIOS_5170_10JUN85_U27.BIN", "roms/machines/ibmat/BIOS_5170_10JUN85_U47.BIN", "" }
             },
             {
-                .name          = "IBM BIOS - Revision 618102x (01/10/84)",
+                .name          = "IBM BIOS - Revision 618102x (01/10/84, masked)",
                 .internal_name = "ibm5170_011084",
                 .bios_type     = BIOS_NORMAL,
                 .files_no      = 2,
@@ -1026,6 +1026,7 @@ machine_at_pc5286_init(const machine_t *model)
 
     ret = bios_load_linear("roms/machines/pc5286/PC5286",
                            0x000f0000, 65536, 0);
+    ret &= rom_present("roms/machines/pc5286/c000.bin");
 
     if (bios_only || !ret)
         return ret;
@@ -1039,6 +1040,9 @@ machine_at_pc5286_init(const machine_t *model)
     device_add(&f82c710_device);
 
     device_add(&ide_isa_device);
+
+    if (gfxcard[0] == VID_INTERNAL)
+        device_add(&chips_82c452_pc5286_device);
 
     return ret;
 }

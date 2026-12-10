@@ -300,10 +300,11 @@ cpu_throttle_stall(int32_t ran)
     cycles -= stall;
 }
 
-/* Compiled blocks hold no debug-register checks. Data and I/O breakpoints can
-   fire on any access, so they still disable the recompiler outright; an
-   execution breakpoint only blocks the block covering it, and a block spans at
-   most two pages. Out of line, as it only runs with a breakpoint armed. */
+#ifdef USE_DYNAREC
+/* Compiled blocks hold no debug-register checks. Data breakpoints can fire on
+   any access, so they still disable the recompiler outright; an execution
+   breakpoint only blocks the block covering it, and a block spans at most two
+   pages. Out of line, as it only runs with a breakpoint armed. */
 static __attribute__((noinline)) int
 dr_blocks_cache(void)
 {
@@ -314,9 +315,17 @@ dr_blocks_cache(void)
         if (!((dr[7] >> (i << 1)) & 0x03))
             continue;
 
-        /* RW 00 is execution; DR0-3 and cs + pc are both linear. */
-        if ((dr[7] >> (16 + (i << 2))) & 0x03)
-            return 1;
+        /* RW 00 is execution; DR0-3 and cs + pc are both linear. An I/O
+           breakpoint (RW 10) needs nothing of the recompiled code: the port
+           access checks it, and the instruction ends the block (io_op_end). */
+        switch ((dr[7] >> (16 + (i << 2))) & 0x03) {
+            case 0x00:
+                break;
+            case 0x02:
+                continue;
+            default:
+                return 1;
+        }
 
         if (((dr[i] >> 12) == page) || ((dr[i] >> 12) == (page + 1)))
             return 1;
@@ -330,7 +339,6 @@ dr_blocks_cache(void)
 #define CACHE_ON_DBG(dbg) (!(cr0 & (1 << 30)) && !(cpu_state.flags & T_FLAG) && !((dbg) && cpu_dr_armed && dr_blocks_cache()))
 #define CACHE_ON()        CACHE_ON_DBG(cpu_debug_regs_486)
 
-#ifdef USE_DYNAREC
 int32_t         cycles_main = 0;
 #    ifdef CODEGEN_BACKEND_HAS_BLOCK_LINK
 /* The block link routine does the loop-top stores itself. */
@@ -797,25 +805,43 @@ exec386_dynarec_dyn(const int dbg)
            also catch any page faults at this stage */
         valid_block = (codeblock_pc_cs(block) == key) && (block->phys == phys_addr) && !((block->status ^ cpu_cur_status) & CPU_STATUS_FLAGS) && ((block->status & cpu_cur_status & CPU_STATUS_MASK) == (cpu_cur_status & CPU_STATUS_MASK));
         if (!valid_block) {
-            page_t  *page = &pages[phys_addr >> 12];
-            uint64_t mask = (uint64_t) 1 << ((phys_addr >> PAGE_MASK_SHIFT) & PAGE_MASK_MASK);
-            int      byte_offset = (phys_addr >> PAGE_BYTE_MASK_SHIFT) & PAGE_BYTE_MASK_OFFSET_MASK;
-            uint64_t byte_mask   = 1ULL << (phys_addr & PAGE_BYTE_MASK_MASK);
-
-            if ((page->code_present_mask & mask) ||
-                ((page->mem != page_ff) && (page->byte_code_present_mask[byte_offset] & byte_mask)))
-            {
-                /* Walk page tree to see if we find the correct block */
-                codeblock_t *new_block = codeblock_tree_find(phys_addr, cs, cs + cpu_state.pc);
-                if (new_block) {
-                    valid_block = (codeblock_pc_cs(new_block) == key) && (new_block->phys == phys_addr) && !((new_block->status ^ cpu_cur_status) & CPU_STATUS_FLAGS) && ((new_block->status & cpu_cur_status & CPU_STATUS_MASK) == (cpu_cur_status & CPU_STATUS_MASK));
-                    if (valid_block) {
-                        block = new_block;
-                        codeblock_hash[hash] = get_block_nr(block);
-                    }
+            /* Walk page tree to see if we find the correct block. Whatever
+               the page's code-present bits say: a flush clears them over the
+               blocks it puts on the dirty list, which stay in the tree, and
+               the hash finds such a block whenever no other one took its
+               slot. */
+            codeblock_t *new_block = codeblock_tree_find(phys_addr, cs, cs + cpu_state.pc);
+            if (new_block) {
+                valid_block = (codeblock_pc_cs(new_block) == key) && (new_block->phys == phys_addr) && !((new_block->status ^ cpu_cur_status) & CPU_STATUS_FLAGS) && ((new_block->status & cpu_cur_status & CPU_STATUS_MASK) == (cpu_cur_status & CPU_STATUS_MASK));
+                if (valid_block) {
+                    block = new_block;
+                    codeblock_hash[hash] = get_block_nr(block);
                 }
             }
         }
+
+#    ifdef CODEGEN_BACKEND_HAS_ENTRY_CHECK
+        /* Writes do not mark a checked block whose current code has the
+           entry check: its code bytes are compared with memory, here and
+           by its code on a linked entry. Written, it is interpreted in its
+           SMC cooldown as the tests below interpret a dirty block; else it
+           holds the kept version compiled from the bytes there now, or it
+           is to be compiled again, for the tests below. */
+        int put_back = 0;
+
+        if (valid_block && ((block->flags & (CODEBLOCK_CHECKED | CODEBLOCK_WAS_RECOMPILED | CODEBLOCK_IN_DIRTY_LIST)) == (CODEBLOCK_CHECKED | CODEBLOCK_WAS_RECOMPILED))) {
+            const int check = codegen_block_check(block);
+
+            if (check < 0) {
+                exec386_dynarec_int();
+                return;
+            }
+            /* Put back runs as a block put back below does, untested */
+            put_back = check;
+        }
+#    else
+        const int put_back = 0;
+#    endif
 
         /* A compiled block off the dirty list, on one page or byte-mask
            chunk (HAS_PAGE2 is set whenever page_mask2 is not 0 on such a
@@ -823,7 +849,7 @@ exec386_dynarec_dyn(const int dbg)
            compiled for this one, passes every test below without a side
            effect, the SMC cooldown's included: it can only interpret a
            block that fails one of these. */
-        if (valid_block &&
+        if (valid_block && !put_back &&
             ((((block->flags & (CODEBLOCK_WAS_RECOMPILED | CODEBLOCK_IN_DIRTY_LIST | CODEBLOCK_HAS_PAGE2)) ^ CODEBLOCK_WAS_RECOMPILED) |
               ((block->TOP ^ cpu_state.TOP) & ((block->flags & CODEBLOCK_STATIC_TOP) ? 7 : 0))) |
              (block->page_mask & *block->dirty_mask))) {
@@ -855,6 +881,13 @@ exec386_dynarec_dyn(const int dbg)
                 else
                 if (!block->valid)
                     valid_block = 0;
+#        ifdef CODEGEN_BACKEND_HAS_ENTRY_CHECK
+                /* Made checked when the flush evicted it from the dirty
+                   list: put back or compiled below, as it would have been
+                   still on the list */
+                else if (!block->head_mem_block)
+                    block->flags &= ~CODEBLOCK_WAS_RECOMPILED;
+#        endif
             }
             if (valid_block && block->page_mask2) {
                 /* We don't want the second page to cause a page
@@ -880,6 +913,10 @@ exec386_dynarec_dyn(const int dbg)
                     else
                     if (!block->valid)
                         valid_block = 0;
+#        ifdef CODEGEN_BACKEND_HAS_ENTRY_CHECK
+                    else if (!block->head_mem_block)
+                        block->flags &= ~CODEBLOCK_WAS_RECOMPILED;
+#        endif
                 }
             }
             if (valid_block && (block->flags & CODEBLOCK_IN_DIRTY_LIST)) {
@@ -906,6 +943,14 @@ exec386_dynarec_dyn(const int dbg)
                them again. */
             if (valid_block && (block->flags & CODEBLOCK_IN_DIRTY_LIST) && (block->flags & CODEBLOCK_NO_IMMEDIATES))
                 codegen_block_restore_version(block);
+#        ifdef CODEGEN_BACKEND_HAS_ENTRY_CHECK
+            /* A checked block written is not put on the dirty list: the same
+               for it, once it is left without code. One with code here was
+               only taken off for its TOP, and compiles as any block does. */
+            else if (valid_block && ((block->flags & (CODEBLOCK_CHECKED | CODEBLOCK_WAS_RECOMPILED | CODEBLOCK_IN_DIRTY_LIST)) == CODEBLOCK_CHECKED) &&
+                     !block->head_mem_block)
+                codegen_block_put_back(block);
+#        endif
         }
     }
 
@@ -1030,6 +1075,9 @@ exec386_dynarec_dyn(const int dbg)
             if (new_ne)
                 CPU_BLOCK_END();
             if ((cpu_state.flags & T_FLAG) || (trap == 2))
+                CPU_BLOCK_END();
+            /* An I/O breakpoint matched: #DB right after this instruction. */
+            if (trap & 4)
                 CPU_BLOCK_END();
             if (smi_line)
                 CPU_BLOCK_END();
@@ -1340,6 +1388,17 @@ exec386_dynarec_common(int32_t cycs, const int dbg)
                    last instruction executed. */
                 if (cpu_flush_pending == 1)
                     cpu_flush_pending++;
+                /* A port matched an I/O breakpoint: the instruction ended the
+                   block (io_op_trap), and #DB comes right after it, as the
+                   interpreted block does it (block_ended). Data and execution
+                   breakpoints keep the code interpreted (dr_blocks_cache()). */
+                if (dbg && (trap & 4) && !cpu_state.abrt && !new_ne) {
+                    flags_rebuild();
+                    trap            = 0;
+                    oldcs           = CS;
+                    cpu_state.oldpc = cpu_state.pc;
+                    x86_int(1);
+                }
             }
             /* Moved on by linked blocks, and by a TSC write (update_tsc_write()). */
             oldtsc = tsc_old;
@@ -1421,6 +1480,7 @@ exec386_dynarec_common(int32_t cycs, const int dbg)
                         nmi = 0;
 #    endif
                     } else if ((cpu_state.flags & I_FLAG) && x86_external_interrupt_pending()) {
+                        cpu_pc98_interrupt_wait();
                         vector = x86_external_interrupt_vector();
                         if (vector != -1) {
                             /* An interrupt that came after the HLT looked: past the
@@ -1875,6 +1935,7 @@ block_ended:
                 nmi = 0;
 #endif
             } else if ((cpu_state.flags & I_FLAG) && x86_external_interrupt_pending() && !cpu_end_block_after_ins) {
+                cpu_pc98_interrupt_wait();
                 vector = x86_external_interrupt_vector();
                 if (vector != -1) {
                     flags_rebuild();

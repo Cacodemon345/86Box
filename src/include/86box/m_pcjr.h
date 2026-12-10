@@ -28,6 +28,7 @@
 #define DOUBLE_INTERPOLATE_LINEAR 3
 
 typedef struct pcjr_s {
+    struct monitor_t *monitor;
     /* Video Controller stuff. */
     mem_mapping_t mapping;
     uint8_t       crtc[32];
@@ -80,6 +81,7 @@ typedef struct pcjr_s {
     int        serial_pos;
     uint8_t    pa;
     uint8_t    pb;
+    struct i8255_t *ppi;
 
     uint8_t    option_modem;
     uint8_t    option_fdc;

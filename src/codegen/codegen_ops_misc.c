@@ -488,9 +488,11 @@ ropFF_16(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fet
         case 0x18: /*CALL far*/
             uop_MOVZX(ir, IREG_pc, src_reg);
             uop_MEM_LOAD_REG_OFFSET(ir, IREG_temp1_W, ireg_seg_base(target_seg), IREG_eaaddr, 2);
+            if (call_far_rm(block, ir, 0, IREG_temp1_W, 0, op_pc + 1))
+                return -1;
             uop_LOAD_FUNC_ARG_REG(ir, 0, IREG_temp1_W);
             uop_LOAD_FUNC_ARG_IMM(ir, 1, op_pc + 1);
-            uop_CALL_FUNC(ir, dynarec_call_far_w);
+            uop_CALL_FUNC(ir, call_far_func(block, 0));
             return -1;
 
         case 0x20: /*JMP*/
@@ -502,7 +504,7 @@ ropFF_16(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fet
             uop_MEM_LOAD_REG_OFFSET(ir, IREG_temp1_W, ireg_seg_base(target_seg), IREG_eaaddr, 2);
             uop_LOAD_FUNC_ARG_REG(ir, 0, IREG_temp1_W);
             uop_LOAD_FUNC_ARG_IMM(ir, 1, op_pc + 1);
-            uop_CALL_FUNC(ir, loadcsjmp);
+            uop_CALL_FUNC(ir, loadcsjmp_pm_fast);
             /*A task switch can keep the RF it loads*/
             if (cpu_debug_regs_486)
                 uop_CALL_FUNC(ir, dynarec_rf_after_op);
@@ -612,9 +614,11 @@ ropFF_32(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fet
         case 0x18: /*CALL far*/
             uop_MOV(ir, IREG_pc, src_reg);
             uop_MEM_LOAD_REG_OFFSET(ir, IREG_temp1_W, ireg_seg_base(target_seg), IREG_eaaddr, 4);
+            if (call_far_rm(block, ir, 1, IREG_temp1_W, 0, op_pc + 1))
+                return -1;
             uop_LOAD_FUNC_ARG_REG(ir, 0, IREG_temp1_W);
             uop_LOAD_FUNC_ARG_IMM(ir, 1, op_pc + 1);
-            uop_CALL_FUNC(ir, dynarec_call_far_l);
+            uop_CALL_FUNC(ir, call_far_func(block, 1));
             return -1;
 
         case 0x20: /*JMP*/
@@ -626,7 +630,7 @@ ropFF_32(codeblock_t *block, ir_data_t *ir, UNUSED(uint8_t opcode), uint32_t fet
             uop_MEM_LOAD_REG_OFFSET(ir, IREG_temp1_W, ireg_seg_base(target_seg), IREG_eaaddr, 4);
             uop_LOAD_FUNC_ARG_REG(ir, 0, IREG_temp1_W);
             uop_LOAD_FUNC_ARG_IMM(ir, 1, op_pc + 1);
-            uop_CALL_FUNC(ir, loadcsjmp);
+            uop_CALL_FUNC(ir, loadcsjmp_pm_fast);
             if (cpu_debug_regs_486)
                 uop_CALL_FUNC(ir, dynarec_rf_after_op);
             return -1;

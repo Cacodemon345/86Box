@@ -28,7 +28,13 @@ extern "C" {
 #include "qt_models_common.hpp"
 
 #include <vector>
+#include <QGridLayout>
+#include <QHBoxLayout>
+#include <QIcon>
+#include <QLabel>
+#include <QSignalBlocker>
 #include "qt_deviceconfig.hpp"
+#include "qt_slirpforwardingdialog.hpp"
 
 #include "qt_defs.hpp"
 
@@ -41,13 +47,12 @@ void
 SettingsNetwork::enableElements(Ui::SettingsNetwork *ui)
 {
     for (int i = 0; i < NET_CARD_MAX; ++i) {
-        net_card_cfg_changed[i] = 0;
-
         auto *nic_cbox      = findChild<QComboBox *>(QString("comboBoxNIC%1").arg(i + 1));
         auto *net_type_cbox = findChild<QComboBox *>(QString("comboBoxNet%1").arg(i + 1));
 
-        auto *intf_label = findChild<QLabel *>(QString("labelIntf%1").arg(i + 1));
-        auto *intf_cbox  = findChild<QComboBox *>(QString("comboBoxIntf%1").arg(i + 1));
+        auto *intf_label   = findChild<QLabel *>(QString("labelIntf%1").arg(i + 1));
+        auto *intf_cbox    = findChild<QComboBox *>(QString("comboBoxIntf%1").arg(i + 1));
+        auto *intf_warning = findChild<QWidget *>(QString("intfWarning%1").arg(i + 1));
 
         auto *conf_btn = findChild<QPushButton *>(QString("pushButtonConf%1").arg(i + 1));
         // auto *net_type_conf_btn      = findChild<QPushButton *>(QString("pushButtonNetTypeConf%1").arg(i + 1));
@@ -60,6 +65,8 @@ SettingsNetwork::enableElements(Ui::SettingsNetwork *ui)
 
         auto *option_list_label = findChild<QLabel *>(QString("labelOptionList%1").arg(i + 1));
         auto *option_list_line  = findChild<QWidget *>(QString("lineOptionList%1").arg(i + 1));
+        auto *slirp_8023_rx     = findChild<QCheckBox *>(QString("boxSlirp8023Rx%1").arg(i + 1));
+        auto *slirp_fwd_btn     = findChild<QPushButton *>(QString("pushButtonSlirpFwd%1").arg(i + 1));
 
         // Shared secret
         auto *secret_label = findChild<QLabel *>(QString("labelSecret%1").arg(i + 1));
@@ -99,6 +106,8 @@ SettingsNetwork::enableElements(Ui::SettingsNetwork *ui)
         // Option list label and line
         option_list_label->setVisible(false);
         option_list_line->setVisible(false);
+        slirp_8023_rx->setVisible(false);
+        slirp_fwd_btn->setVisible(false);
 
         // VDE
         vde_socket_label->setVisible(false);
@@ -111,6 +120,7 @@ SettingsNetwork::enableElements(Ui::SettingsNetwork *ui)
         // PCAP
         intf_cbox->setVisible(false);
         intf_label->setVisible(false);
+        intf_warning->setVisible(false);
 
         // Don't enable anything unless there's a nic selected
         if (nic_cbox->currentData().toInt() != 0) {
@@ -134,6 +144,7 @@ SettingsNetwork::enableElements(Ui::SettingsNetwork *ui)
 
                     intf_cbox->setVisible(true);
                     intf_label->setVisible(true);
+                    intf_warning->setVisible(intf_cbox->currentData().toInt() <= 0);
                     break;
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -175,7 +186,15 @@ SettingsNetwork::enableElements(Ui::SettingsNetwork *ui)
                     hostname_value->setVisible(true);
                     break;
 
-                case NET_TYPE_SLIRP:
+                case NET_TYPE_SLIRP: {
+                    const char *nic_name = network_card_get_internal_name(nic);
+                    const bool ethernet = nic_name && strcmp(nic_name, "modem") && strcmp(nic_name, "plip");
+                    option_list_label->setVisible(ethernet);
+                    option_list_line->setVisible(ethernet);
+                    slirp_8023_rx->setVisible(ethernet);
+                    slirp_fwd_btn->setVisible(true);
+                    break;
+                }
                 default:
                     break;
             }
@@ -189,13 +208,36 @@ SettingsNetwork::SettingsNetwork(QWidget *parent)
 {
     ui->setupUi(this);
 
+    const QIcon warning_icon(QStringLiteral(":/misc/qt/icons/warning.ico"));
+
+    for (int i = 0; i < NET_CARD_MAX; i++) {
+        auto *layout = findChild<QGridLayout *>(QString("gridLayoutOptions%1").arg(i + 1));
+        if (layout == nullptr)
+            continue;
+
+        auto *warning = new QWidget(this);
+        warning->setObjectName(QString("intfWarning%1").arg(i + 1));
+        auto *warning_layout = new QHBoxLayout(warning);
+        warning_layout->setContentsMargins(0, 0, 0, 0);
+
+        auto *icon = new QLabel(warning);
+        icon->setPixmap(warning_icon.pixmap(warning_icon.actualSize(QSize(16, 16))));
+        auto *text = new QLabel(tr("When \"None\" is selected, the network card will not be used."), warning);
+        text->setWordWrap(true);
+
+        warning_layout->addWidget(icon, 0, Qt::AlignTop);
+        warning_layout->addWidget(text, 1);
+        layout->addWidget(warning, 1, 0, 1, 2);
+        warning->setVisible(false);
+    }
+
     for (int i = 0; i < NET_CARD_MAX; i++) {
         sc[i]                           = new SettingsCompleter(findChild<QComboBox *>(QString("comboBoxNIC%1").arg(i + 1)), nullptr);
         scDevice[i]                     = new SettingsCompleter(findChild<QComboBox *>(QString("comboBoxIntf%1").arg(i + 1)), nullptr);
     }
 
+    initializeHostOptions();
     onCurrentMachineChanged(machine);
-    enableElements(ui);
     for (int i = 0; i < NET_CARD_MAX; i++) {
         auto *nic_cbox      = findChild<QComboBox *>(QString("comboBoxNIC%1").arg(i + 1));
         auto *net_type_cbox = findChild<QComboBox *>(QString("comboBoxNet%1").arg(i + 1));
@@ -239,8 +281,13 @@ SettingsNetwork::changed()
 #endif
         has_changed                 |= (net_cards_conf[i].device_num != cbox->currentData().toInt());
         has_changed                 |= net_card_cfg_changed[i];
+        has_changed                 |= slirp_fwd_changed[i];
         cbox                         = findChild<QComboBox *>(QString("comboBoxNet%1").arg(i + 1));
         has_changed                 |= (net_cards_conf[i].net_type != cbox->currentData().toInt());
+        if (cbox->currentData().toInt() == NET_TYPE_SLIRP) {
+            auto *slirp_8023_rx = findChild<QCheckBox *>(QString("boxSlirp8023Rx%1").arg(i + 1));
+            has_changed |= (net_cards_conf[i].slirp_8023_rx != slirp_8023_rx->isChecked());
+        }
         cbox                         = findChild<QComboBox *>(QString("comboBoxIntf%1").arg(i + 1));
         auto *hostname_value         = findChild<QLineEdit *>(QString("hostnameSwitch%1").arg(i + 1));
         auto *promisc_value          = findChild<QCheckBox *>(QString("boxPromisc%1").arg(i + 1));
@@ -293,6 +340,14 @@ SettingsNetwork::save(int soft)
     if (soft)
         return;
 
+    /* Write the port forwarding rules the dialog accepted, before the
+       rest of the (hard reset) settings apply. */
+    for (int i = 0; i < NET_CARD_MAX; ++i) {
+        if (slirp_fwd_changed[i])
+            SlirpForwardingDialog::writeRules(i, slirp_fwd_new[i]);
+        slirp_fwd_changed[i] = false;
+    }
+
     for (int i = 0; i < NET_CARD_MAX; ++i) {
         auto *cbox = findChild<QComboBox *>(QString("comboBoxNIC%1").arg(i + 1));
 #ifdef HAS_VDE
@@ -304,6 +359,8 @@ SettingsNetwork::save(int soft)
         net_cards_conf[i].device_num = cbox->currentData().toInt();
         cbox                         = findChild<QComboBox *>(QString("comboBoxNet%1").arg(i + 1));
         net_cards_conf[i].net_type   = cbox->currentData().toInt();
+        auto *slirp_8023_rx          = findChild<QCheckBox *>(QString("boxSlirp8023Rx%1").arg(i + 1));
+        net_cards_conf[i].slirp_8023_rx = (net_cards_conf[i].net_type == NET_TYPE_SLIRP) && slirp_8023_rx->isChecked();
         cbox                         = findChild<QComboBox *>(QString("comboBoxIntf%1").arg(i + 1));
         auto *hostname_value         = findChild<QLineEdit *>(QString("hostnameSwitch%1").arg(i + 1));
         auto *promisc_value          = findChild<QCheckBox *>(QString("boxPromisc%1").arg(i + 1));
@@ -343,19 +400,19 @@ SettingsNetwork::onCurrentMachineChanged(int machineId)
     this->machineId = machineId;
 
     int c           = 0;
-    int selectedRow = 0;
-
     // Network Card
     QComboBox          *cbox_[NET_CARD_MAX]        = { 0 };
     QAbstractItemModel *models[NET_CARD_MAX]       = { 0 };
     int                 removeRows_[NET_CARD_MAX]  = { 0 };
     int                 selectedRows[NET_CARD_MAX] = { 0 };
+    int                 preferredCards[NET_CARD_MAX];
     int                 m_has_net                  = (!!machine_has_flags_64(machineId, MACHINE_NIC_PRI)) | ((!!machine_has_flags_64(machineId, MACHINE_NIC_SEC)) << 1);
 
     for (uint8_t i = 0; i < NET_CARD_MAX; ++i) {
         sc[i]->removeRows();
-        scDevice[i]->removeRows();
         cbox_[i]       = findChild<QComboBox *>(QString("comboBoxNIC%1").arg(i + 1));
+        const QVariant current = cbox_[i]->currentData();
+        preferredCards[i] = current.isValid() ? current.toInt() : net_cards_conf[i].device_num;
         models[i]      = cbox_[i]->model();
         removeRows_[i] = models[i]->rowCount();
     }
@@ -374,7 +431,7 @@ SettingsNetwork::onCurrentMachineChanged(int machineId)
                     int row = rows[i].add(name, c);
                     sc[i]->addDevice(card.dev, name);
 
-                    if (c == net_cards_conf[i].device_num)
+                    if (c == preferredCards[i])
                         selectedRows[i] = row - removeRows_[i];
                 }
             }
@@ -382,15 +439,22 @@ SettingsNetwork::onCurrentMachineChanged(int machineId)
     }
 
     for (uint8_t i = 0; i < NET_CARD_MAX; ++i) {
+        const QSignalBlocker blocker(cbox_[i]);
         rows[i].commit();
         models[i]->removeRows(0, removeRows_[i]);
         cbox_[i]->setEnabled(models[i]->rowCount() > 1);
-        cbox_[i]->setCurrentIndex(-1);
         cbox_[i]->setCurrentIndex(selectedRows[i]);
+    }
 
+    enableElements(ui);
+}
+
+void
+SettingsNetwork::initializeHostOptions()
+{
+    for (int i = 0; i < NET_CARD_MAX; ++i) {
         auto cbox       = findChild<QComboBox *>(QString("comboBoxNet%1").arg(i + 1));
         auto model      = cbox->model();
-        auto removeRows = model->rowCount();
         Models::Batch typeRows(model);
         typeRows.add(tr("Null Driver"), NET_TYPE_NONE);
         typeRows.add("SLiRP", NET_TYPE_SLIRP);
@@ -414,16 +478,14 @@ SettingsNetwork::onCurrentMachineChanged(int machineId)
 #endif /* ENABLE_NET_NRSWITCH */
         typeRows.commit();
 
-        model->removeRows(0, removeRows);
         cbox->setCurrentIndex(cbox->findData(net_cards_conf[i].net_type));
 
-        selectedRow = 0;
+        int selectedRow = 0;
 
         if (network_ndev > 0) {
             QString currentPcapDevice = net_cards_conf[i].host_dev_name;
             cbox                      = findChild<QComboBox *>(QString("comboBoxIntf%1").arg(i + 1));
             model                     = cbox->model();
-            removeRows                = model->rowCount();
             Models::Batch intfRows(model);
             for (int c = 0; c < network_ndev; c++) {
                 intfRows.add(tr(network_devs[c].description), c);
@@ -433,9 +495,11 @@ SettingsNetwork::onCurrentMachineChanged(int machineId)
                 }
             }
             intfRows.commit();
-            model->removeRows(0, removeRows);
             cbox->setCurrentIndex(selectedRow);
         }
+
+        auto *slirp_8023_rx = findChild<QCheckBox *>(QString("boxSlirp8023Rx%1").arg(i + 1));
+        slirp_8023_rx->setChecked(net_cards_conf[i].slirp_8023_rx);
 
         if (net_cards_conf[i].net_type == NET_TYPE_VDE) {
 #ifdef HAS_VDE
@@ -482,11 +546,11 @@ SettingsNetwork::on_pushButtonConf1_clicked()
     if (netCard == NET_INTERNAL) {
         device = machine_get_net_device(machineId);
         if (!machine_has_flags_64(machineId, MACHINE_NIC_SEC)) {
-            net_card_cfg_changed[0] = DeviceConfig::ConfigureDevice(device);
+            net_card_cfg_changed[0] |= DeviceConfig::ConfigureDevice(device);
             return;
         }
     }
-    net_card_cfg_changed[0] = DeviceConfig::ConfigureDevice(device, 1);
+    net_card_cfg_changed[0] |= DeviceConfig::ConfigureDevice(device, 1);
 }
 
 void
@@ -496,7 +560,7 @@ SettingsNetwork::on_pushButtonConf2_clicked()
     auto *device  = network_card_getdevice(netCard);
     if (netCard == NET_INTERNAL)
         device = machine_get_net_device(machineId);
-    net_card_cfg_changed[1] = DeviceConfig::ConfigureDevice(device, 2);
+    net_card_cfg_changed[1] |= DeviceConfig::ConfigureDevice(device, 2);
 }
 
 void
@@ -504,7 +568,7 @@ SettingsNetwork::on_pushButtonConf3_clicked()
 {
     int   netCard = ui->comboBoxNIC3->currentData().toInt();
     auto *device  = network_card_getdevice(netCard);
-    net_card_cfg_changed[2] = DeviceConfig::ConfigureDevice(device, 3);
+    net_card_cfg_changed[2] |= DeviceConfig::ConfigureDevice(device, 3);
 }
 
 void
@@ -512,5 +576,48 @@ SettingsNetwork::on_pushButtonConf4_clicked()
 {
     int   netCard = ui->comboBoxNIC4->currentData().toInt();
     auto *device  = network_card_getdevice(netCard);
-    net_card_cfg_changed[3] = DeviceConfig::ConfigureDevice(device, 4);
+    net_card_cfg_changed[3] |= DeviceConfig::ConfigureDevice(device, 4);
+}
+
+/* The dialog's accepted rules are kept here and written to the
+   configuration only when the settings are saved; net_slirp.c reads them
+   on initialization, so they apply after a hard reset. */
+void
+SettingsNetwork::on_pushButtonSlirpFwd1_clicked()
+{
+    SlirpForwardingDialog dlg(0, this);
+    if (dlg.exec() == QDialog::Accepted) {
+        slirp_fwd_new[0]     = dlg.rules();
+        slirp_fwd_changed[0] = dlg.changed();
+    }
+}
+
+void
+SettingsNetwork::on_pushButtonSlirpFwd2_clicked()
+{
+    SlirpForwardingDialog dlg(1, this);
+    if (dlg.exec() == QDialog::Accepted) {
+        slirp_fwd_new[1]     = dlg.rules();
+        slirp_fwd_changed[1] = dlg.changed();
+    }
+}
+
+void
+SettingsNetwork::on_pushButtonSlirpFwd3_clicked()
+{
+    SlirpForwardingDialog dlg(2, this);
+    if (dlg.exec() == QDialog::Accepted) {
+        slirp_fwd_new[2]     = dlg.rules();
+        slirp_fwd_changed[2] = dlg.changed();
+    }
+}
+
+void
+SettingsNetwork::on_pushButtonSlirpFwd4_clicked()
+{
+    SlirpForwardingDialog dlg(3, this);
+    if (dlg.exec() == QDialog::Accepted) {
+        slirp_fwd_new[3]     = dlg.rules();
+        slirp_fwd_changed[3] = dlg.changed();
+    }
 }

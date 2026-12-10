@@ -20,9 +20,11 @@
 #include <wchar.h>
 #define HAVE_STDARG_H
 #include <86box/86box.h>
+#include <86box/automation.h>
 #include <86box/machine.h>
 #include "cpu.h"
 #include "x86.h"
+#include <86box/ui.h>
 #include <86box/io.h>
 #include <86box/pic.h>
 #include <86box/mem.h>
@@ -41,6 +43,9 @@ typedef struct pci_card_t {
     uint8_t     bus;
     uint8_t     id;
     uint8_t     type;
+    /* 1-based physical slot number of an add-in slot, in the order the machine
+       registers them; 0 for an on-board device, which is not a slot. */
+    uint8_t     slot_number;
     uint8_t     irq_routing[PCI_INT_PINS_NUM];
 
     void *      priv;
@@ -75,6 +80,11 @@ uint32_t    pci_size = 0x1000;
 
 static pci_card_t  pci_cards[PCI_CARDS_NUM];
 static pci_card_desc_t  pci_card_descs[PCI_CARDS_NUM];
+/* Cards dropped without an add-in slot during the last registration. */
+static const char *pci_dropped_cards[PCI_CARDS_NUM];
+/* Numbering of the add-in slots, in the order the machine registers them. */
+static uint8_t     last_slot_number;
+static uint8_t     pci_dropped_num;
 static uint8_t     pci_pmc = 0;
 static uint8_t     last_pci_card = 0;
 static uint8_t     last_normal_pci_card = 0;
@@ -195,7 +205,7 @@ pci_set_irq_routing(int pci_int, int irq)
        the new one, on the same side pci_irq() drove it: where the board
        wires the PIRQ to an I/O APIC input of its own, only the 8259 side
        follows the steering, and the PIRQ's own input stays as it is. */
-    int wired = ioapic_pirq_intin(pci_int - 1) != PCI_APIC_INTIN_INVALID;
+    int wired = (ioapic_pirq_intin(pci_int - 1) != PCI_APIC_INTIN_INVALID) && !ioapic_pirq_steered_isa();
 
     for (int i = 0; i < pci_pirq_srcs[pci_int - 1]; i++) {
         uint8_t *irq_state = pci_pirq_src[pci_int - 1][i];
@@ -467,7 +477,7 @@ pci_irq(uint8_t slot, uint8_t pci_int, int level, int set, uint8_t *irq_state)
                         if (ioapic_pirq_intin(irq_routing) != PCI_APIC_INTIN_INVALID) {
                             intin              = ioapic_pirq_intin(irq_routing);
                             direct_intin_route = 1;
-                            pirq_wired         = 1;
+                            pirq_wired         = !ioapic_pirq_steered_isa();
                         }
 
                         irq_line = pci_irqs[irq_routing];
@@ -511,7 +521,7 @@ pci_irq(uint8_t slot, uint8_t pci_int, int level, int set, uint8_t *irq_state)
                 if (ioapic_pirq_intin(slot) != PCI_APIC_INTIN_INVALID) {
                     intin              = ioapic_pirq_intin(slot);
                     direct_intin_route = 1;
-                    pirq_wired         = 1;
+                    pirq_wired         = !ioapic_pirq_steered_isa();
                 }
 
                 irq_line    = pci_irqs[slot];
@@ -554,10 +564,26 @@ pci_irq(uint8_t slot, uint8_t pci_int, int level, int set, uint8_t *irq_state)
        to (picint_steered); which of the two the operating system listens
        to is its choice, made in the redirection table and the 8259 masks,
        not ours. Where the I/O APIC's inputs are the IRQ lines themselves
-       (the ESC), or the board does not say how it is wired, the 8259 side
-       mirrors it there as well. */
+       (the ESC, or one inside the south bridge, ioapic_pirq_steered_isa),
+       or the board does not say how it is wired, the 8259 side mirrors it
+       there as well. */
     if (direct_intin_route)
         pci_apic_direct_intin(intin, irq_line, set, irq_state);
+
+#ifdef USE_VFIO
+    /* VFIO is an edge to the 8259 (see above), which keeps no state for it, and
+       which the I/O APIC input of the IRQ would see as a pulse. Track the level
+       here, and hold that input like the level it is, as VFIO only finds out
+       whether the device is still asserting when the I/O APIC asks on EOI. */
+    if (is_vfio && (irq_state != NULL)) {
+        picint_steered(1 << irq_line, level, set, irq_state);
+        if (pirq_wired)
+            *irq_state = !!set;
+        else
+            picint_ioapic_level(1 << irq_line, set, irq_state);
+        return;
+    }
+#endif
 
     if (pirq_wired)
         picint_steered(1 << irq_line, level, set, irq_state);
@@ -602,6 +628,62 @@ pci_get_irq_line(uint8_t slot, uint8_t pci_int)
     }
 
     return (irq_line > PCI_IRQ_MAX) ? 0xff : irq_line;
+}
+
+/* Get the I/O APIC inputs a PCI card's interrupt pin currently reaches, as a mask,
+   or 0 if none. This follows the PCI card path of pci_irq(). */
+uint32_t
+pci_get_irq_intins(uint8_t slot, uint8_t pci_int)
+{
+    uint8_t  irq_routing;
+    uint8_t  irq_line   = 0xff;
+    uint8_t  pirq_wired = 0;
+    uint8_t  intin;
+    uint32_t ret = 0;
+
+    if ((slot > PCI_CARD_MAX) || !last_pci_card || (pci_int < PCI_INTA) || (pci_int > PCI_INTD) ||
+        !ioapic_legacy_irq_enabled())
+        return 0;
+
+    intin = pci_apic_intin_route[pci_cards[slot].bus][pci_cards[slot].id][pci_int - PCI_INTA];
+
+    if (pci_flags & FLAG_NO_IRQ_STEERING)
+        irq_line = pci_cards[slot].read(0, PCI_REG_INT_LINE, 1, pci_cards[slot].priv);
+    else {
+        irq_routing = pci_cards[slot].irq_routing[pci_int - PCI_INTA];
+
+        switch (irq_routing) {
+            default:
+                break;
+
+            case 0x01 ... PCI_IRQS_NUM:
+                irq_routing = (irq_routing - PCI_INTA) & PCI_IRQ_MAX;
+                if (ioapic_pirq_intin(irq_routing) != PCI_APIC_INTIN_INVALID) {
+                    intin      = ioapic_pirq_intin(irq_routing);
+                    pirq_wired = !ioapic_pirq_steered_isa();
+                }
+                irq_line = pci_irqs[irq_routing];
+                break;
+
+            case (PCI_DIRQ_BASE | 0x00) ... (PCI_DIRQ_BASE | PCI_DIRQ_MAX):
+                irq_line = irq_routing & PCI_DIRQ_MAX;
+                break;
+        }
+    }
+
+    if (irq_line > PCI_IRQ_MAX)
+        irq_line = 0xff;
+
+    /* An input of its own, and the input of the IRQ the 8259 side drives. */
+    if ((intin < PCI_APIC_INTIN_NUM) && ioapic_pci_intin_own_wire(intin, irq_line))
+        ret |= 1u << intin;
+    if ((irq_line != 0xff) && !pirq_wired) {
+        intin = ioapic_legacy_irq_intin((irq_line == 2) ? 9 : irq_line);
+        if (intin < PCI_APIC_INTIN_NUM)
+            ret |= 1u << intin;
+    }
+
+    return ret;
 }
 
 static void
@@ -1164,8 +1246,9 @@ pci_register_bus_slot(int bus, int card, int type, int inta, int intb, int intc,
     dev->read                           = NULL;
     dev->write                          = NULL;
     dev->priv                           = NULL;
-    pci_card_to_slot_mapping[bus][card] = last_pci_card;
 
+    pci_card_to_slot_mapping[bus][card] = last_pci_card;
+    dev->slot_number = (type == PCI_CARD_NORMAL) ? ++last_slot_number : 0;
     pci_log("pci_register_slot(): pci_cards[%i].bus = %02X; .id = %02X\n", last_pci_card, bus, card);
 
     if (type == PCI_CARD_NORMAL) {
@@ -1306,6 +1389,15 @@ pci_register_card(int pci_card)
                 *(dev->slot) = i;
 
                 ret = i;
+            } else if ((dev->type & PCI_ADD_MASK) == PCI_CARD_NORMAL) {
+                /* A card the user selected has nowhere to go: keep its name for
+                   the single report shown after the whole registration pass. */
+                const char *name = device_get_name_from_priv(dev->priv);
+
+                pci_log("pci_register_card(): no free slot for %s, dropping it\n",
+                        name ? name : "a PCI card");
+                if (pci_dropped_num < PCI_CARDS_NUM)
+                    pci_dropped_cards[pci_dropped_num++] = name ? name : "a selected card";
             }
         }
 
@@ -1313,6 +1405,71 @@ pci_register_card(int pci_card)
     }
 
     return ret;
+}
+
+int
+pci_get_nr_slots(void)
+{
+    return last_pci_card;
+}
+
+uint8_t
+pci_get_slot_number(int index)
+{
+    if ((index < 0) || (index >= last_pci_card))
+        return 0;
+
+    return pci_cards[index].slot_number;
+}
+
+const char *
+pci_get_slot_device_name(int index)
+{
+    if ((index < 0) || (index >= last_pci_card))
+        return NULL;
+
+    if ((pci_cards[index].read == NULL) && (pci_cards[index].write == NULL))
+        return NULL;
+
+    return device_get_name_from_priv(pci_cards[index].priv);
+}
+
+/* Returns 0 for an empty slot, 1 for an occupied one. */
+int
+pci_get_slot_info(int index, uint8_t *bus, uint8_t *dev, uint8_t *type, uint8_t *irq_routing,
+                  uint16_t *vendor, uint16_t *device)
+{
+    const pci_card_t *card;
+
+    if ((index < 0) || (index >= last_pci_card))
+        return 0;
+
+    card = &pci_cards[index];
+
+    if ((card->read == NULL) && (card->write == NULL))
+        return 0;
+
+    if (bus != NULL)
+        *bus = card->bus;
+    if (dev != NULL)
+        *dev = card->id;
+    if (type != NULL)
+        *type = card->type;
+    if (irq_routing != NULL) {
+        for (uint8_t i = 0; i < PCI_INT_PINS_NUM; i++)
+            irq_routing[i] = card->irq_routing[i];
+    }
+
+    *vendor = 0xffff;
+    *device = 0xffff;
+    if (card->read != NULL) {
+        *vendor = card->read(0, 0x00, 1, card->priv) |
+                  (card->read(0, 0x01, 1, card->priv) << 8);
+        *device = card->read(0, 0x02, 1, card->priv) |
+                  (card->read(0, 0x03, 1, card->priv) << 8);
+    }
+
+    return 1;
 }
 
 /* Add an instance of the PCI bridge. */
@@ -1344,6 +1501,7 @@ pci_register_cards(void)
     uint8_t *slot;
 #endif
 
+    pci_dropped_num      = 0;
     next_normal_pci_card = 0;
 
     if (next_pci_card > 0) {
@@ -1370,6 +1528,27 @@ pci_register_cards(void)
         }
     }
 
+    if (pci_dropped_num > 0) {
+        char message[4096];
+        int  len = snprintf(message, sizeof(message),
+                            "The following PCI cards could not be placed in any add-in slot:");
+
+        for (int i = 0; (i < pci_dropped_num) && (len > 0) && (len < (int) sizeof(message)); i++)
+            len += snprintf(&message[len], sizeof(message) - (size_t) len, "\n\n%s",
+                            pci_dropped_cards[i]);
+
+        pci_log("%s\n", message);
+        /* With an automation client, nobody may be there to dismiss the dialog,
+           and while it's up the machine and the socket are stuck; the message
+           is in the log. */
+#ifdef USE_AUTOMATION
+        if (automation_path[0] == '\0')
+#endif
+            ui_msgbox(MBX_WARNING, message);
+
+        pci_dropped_num = 0;
+    }
+
     next_pci_card = 0;
     normal_pci_cards = 0;
 
@@ -1381,14 +1560,18 @@ pci_slots_clear(void)
 {
     uint8_t i;
 
-    last_pci_card = last_normal_pci_card = 0;
-    last_normal_pci_card                 = 0;
-    last_pci_bus                         = 1;
+    /* Registered slot layout: built by pci_register_bus() and
+       pci_register_bus_slot(), then fixed for the life of the machine. */
+    last_normal_pci_card = 0;
+    last_slot_number     = 0;
+    last_pci_card        = 0;
+    last_pci_bus         = 1;
 
-    next_pci_card                        = 0;
-    normal_pci_cards                     = 0;
-
-    next_normal_pci_card                 = 0;
+    /* Pending card counters: filled by pci_add_card(), then consumed and
+       cleared by pci_register_cards(). */
+    next_pci_card        = 0;
+    normal_pci_cards     = 0;
+    next_normal_pci_card = 0;
 
     for (i = 0; i < PCI_CARDS_NUM; i++)
         pci_clear_slot(i);

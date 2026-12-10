@@ -18,6 +18,7 @@
 
 add_library(dev OBJECT
     access_bus.c
+    acerv10_ctl.c
     ast_nvr.c
     ast_readout.c
     board_led.c
@@ -69,8 +70,12 @@ add_library(dev OBJECT
     mouse_bus.c
     mouse_ibm7690_tablet.c
     mouse_microtouch_touchscreen.c
+    mouse_elo_touchscreen.c
     mouse_ps2.c
     mouse_upc.c
+    nec_mate_unk.c
+    # Generic Intel 8255 core used by PC-98
+    mouse_logibus.c
     mouse_serial.c
     mouse_vaxmate.c
     novell_cardkey.c
@@ -82,6 +87,7 @@ add_library(dev OBJECT
     serial_backend.c
     serial_host.c
     serial_i8251.c
+    serial_pc9861k.c
     serial_ns8250.c
     serial_scn26x1.c
     softpower_ibm5140.c
@@ -93,12 +99,26 @@ add_library(dev OBJECT
     unittester.c
     zenith_scratchpad.c
     lightpen_pxl380.c
+    ../pcmcia/pcmcia.c
+    ../pcmcia/pcic_pd6722.c
+    ../pcmcia/net_te100pc16.c
+    ../pcmcia/pccard_cis.c
+    ../pcmcia/pccard_mfc.c
+    ../pcmcia/scsi_apa1460.c
+    ../pcmcia/pccard_cf.c
 )
 
 add_subdirectory(modem)
 
 if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT MSVC)
-    target_link_libraries(86Box atomic)
+    # Not every GCC ships libatomic (NetBSD's has the atomics built in).
+    include(CheckCSourceCompiles)
+    set(CMAKE_REQUIRED_LIBRARIES atomic)
+    check_c_source_compiles("int main(void) { return 0; }" HAVE_LIBATOMIC)
+    unset(CMAKE_REQUIRED_LIBRARIES)
+    if(HAVE_LIBATOMIC)
+        target_link_libraries(86Box atomic)
+    endif()
 endif()
 
 if(ISAMEM_RAMPAGE)
@@ -140,7 +160,4 @@ if(PCL)
     target_compile_definitions(dev PRIVATE USE_PCL)
 endif()
 
-if(WACOM)
-    target_compile_definitions(dev PRIVATE USE_WACOM)
-    target_sources(dev PRIVATE mouse_wacom_tablet.c)
-endif()
+target_sources(dev PRIVATE mouse_wacom_tablet.c)

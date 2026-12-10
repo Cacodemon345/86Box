@@ -67,6 +67,7 @@
 #define FDC_FLAG_TANDY2K             0x4000000  /* Tandy 2000, no DOR latch on board */
 #define FDC_FLAG_COMPAQ              0x8000000  /* Compaq 386, drive type sense at 3F1 */
 #define FDC_FLAG_IGNORE_DENSEL_FORCE 0x10000000 /* FDC ignores DENSEL on HD media */
+#define FDC_FLAG_PC98                0x20000000 /* PC-98 selects drives in command bytes */
 #define FDC_FLAG_HOSTED              0x40000000 /* Behind another device: no I/O ports,
                                                    DMA and interrupt through its host */
 #define FDC_FLAG_PNP                 0x80000000 /* FDC is PnP */
@@ -131,6 +132,7 @@ typedef struct fdc_t {
     uint8_t format_state;
     uint8_t format_n;
     uint8_t step;
+    uint8_t ras_b;
     uint8_t noprec;
     uint8_t data_ready;
     uint16_t xfer_count;
@@ -160,6 +162,8 @@ typedef struct fdc_t {
 
     uint8_t media_id;
     uint8_t bus;
+
+    uint8_t find_index;
 
     uint8_t params[15];
     uint8_t specify[2];
@@ -191,6 +195,7 @@ typedef struct fdc_t {
     void *fifo_p;
     int fifointest;
     uint8_t drive_interface_gated;
+    uint8_t ready_dropped; /* PC-98: units whose media was removed */
 
     sector_id_t read_track_sector;
     sector_id_t format_sector_id;
@@ -281,6 +286,7 @@ extern void fdc_sector_finishread(fdc_t *fdc);
 extern void fdc_track_finishread(fdc_t *fdc, int condition);
 extern int  fdc_is_verify(fdc_t *fdc);
 
+extern void fdc_index_pulse(fdc_t *fdc);
 extern void fdc_overrun(fdc_t *fdc);
 extern void fdc_set_base(fdc_t *fdc, int base);
 extern void fdc_set_irq(fdc_t *fdc, int irq);
@@ -300,9 +306,11 @@ extern void    fdc_reset(void *priv);
 extern uint8_t fdc_get_current_drive(void);
 extern void    fdc_seek_complete_interrupt(fdc_t *fdc, int drive);
 extern void    fdc_diskchange_interrupt(fdc_t *fdc, int drive);
+extern void    fdc_media_removed(fdc_t *fdc, int drive);
 
 #ifdef EMU_DEVICE_H
 extern const device_t fdc_xt_device;
+extern const device_t fdc_pc98_device;
 extern const device_t fdc_xt_sec_device;
 extern const device_t fdc_xt_ter_device;
 extern const device_t fdc_xt_qua_device;

@@ -10,13 +10,17 @@
  *
  * Authors: Joakim L. Gilje <jgilje@jgilje.net>
  *          Jasmine Iwanek <jriwanek@gmail.com>
+ *          Marcos Alves
  *
  *          Copyright 2021 Joakim L. Gilje
  *          Copyright 2025 Jasmine Iwanek
+ *          Copyright 2026 Marcos Alves
  */
 #include <cstdint>
 #include <cstdio>
 #include <vector>
+
+#include <QSignalBlocker>
 #ifdef USE_VFIO
 #    include <algorithm>
 #    include <cstring>
@@ -51,6 +55,7 @@ extern "C" {
 #include "qt_settings_completer.hpp"
 
 #include "qt_settingsotherperipherals.hpp"
+#include "qt_settingspcmcia.hpp"
 #include "ui_qt_settingsotherperipherals.h"
 
 #include "qt_deviceconfig.hpp"
@@ -198,12 +203,18 @@ SettingsOtherPeripherals::SettingsOtherPeripherals(QWidget *parent)
 {
     ui->setupUi(this);
 
+    /* The PC Card controller and its sockets, a tab of its own. */
+    pcmcia = new SettingsPcmcia(this);
+    ui->tabWidgetSound->addTab(pcmcia, QIcon(":/settings/qt/icons/pcmcia.ico"), tr("PCMCIA"));
+
     /* Memory expansion cards: one shared set of four slots, fed from the
        ISA board list (isamem) on ISA machines and from the MCA board list
        (mcamem) on MCA machines. */
     for (uint8_t i = 0; i < ISAMEM_MAX; ++i) {
         scMemExpCard[i] = new SettingsCompleter(findChild<QComboBox *>(QString("comboBoxMemExpCard%1").arg(i + 1)), nullptr);
         memexp_cfg_changed[i] = 0;
+        isaMemoryCards[i] = isamem_type[i];
+        mcaMemoryCards[i] = mcamem_type[i];
     }
 
     for (uint8_t i = 0; i < ISAROM_MAX; ++i) {
@@ -213,6 +224,12 @@ SettingsOtherPeripherals::SettingsOtherPeripherals(QWidget *parent)
 
     scRTC           = new SettingsCompleter(ui->comboBoxRTC, nullptr);
     isartc_cfg_changed         = 0;
+
+    ui->checkBoxISABugger->setChecked(bugger_enabled > 0);
+    ui->checkBoxPOSTCard->setChecked(postcard_enabled > 0);
+    ui->checkBoxUnitTester->setChecked(unittester_enabled > 0);
+    ui->pushButtonConfigureUT->setEnabled(ui->checkBoxUnitTester->isChecked());
+    ui->checkBoxKeyCard->setChecked(novell_keycard_enabled > 0);
 
     unittester_cfg_changed     = 0;
     softpower_cfg_changed      = 0;
@@ -313,42 +330,42 @@ SettingsOtherPeripherals::~SettingsOtherPeripherals()
 void
 SettingsOtherPeripherals::onCurrentMachineChanged(int machineId)
 {
+    if (this->machineId >= 0) {
+        const bool hadMca = machine_has_bus(this->machineId, MACHINE_BUS_MCA) > 0;
+        if (hadMca || hasIsaOrSidecarBus(this->machineId)) {
+            int *pending = hadMca ? mcaMemoryCards : isaMemoryCards;
+            for (uint8_t i = 0; i < ISAMEM_MAX; ++i) {
+                auto *combo = findChild<QComboBox *>(QString("comboBoxMemExpCard%1").arg(i + 1));
+                pending[i] = combo->currentData().toInt();
+            }
+        }
+    }
+
     this->machineId = machineId;
+    pcmcia->onCurrentMachineChanged(machineId);
 
     bool machineHasIsa          = (machine_has_bus(machineId, MACHINE_BUS_ISA) > 0);
     bool machineHasIsaOrSidecar = hasIsaOrSidecarBus(machineId);
     const bool nativeSoftPower = machines[machineId].init == machine_ibm5140_init;
 
-    ui->pushButtonConfigureRTC->setEnabled(machineHasIsaOrSidecar);
     ui->comboBoxRTC->setEnabled(machineHasIsaOrSidecar);
     ui->checkBoxISABugger->setEnabled(machineHasIsa);
-    ui->pushButtonConfigureUT->setEnabled(unittester_enabled > 0);
     ui->checkBoxKeyCard->setEnabled(machineHasIsa);
-    ui->pushButtonConfigureKeyCard->setEnabled(novell_keycard_enabled > 0);
+    ui->pushButtonConfigureKeyCard->setEnabled(machineHasIsa && ui->checkBoxKeyCard->isChecked());
     ui->checkBoxSoftPower->setEnabled(machineHasIsa && !nativeSoftPower);
     ui->pushButtonConfigureSoftPower->setEnabled(machineHasIsa && !nativeSoftPower && softpower_card_enabled);
 
-    ui->checkBoxISABugger->setChecked((machineHasIsa && (bugger_enabled > 0)) ? true : false);
-    ui->checkBoxPOSTCard->setChecked(postcard_enabled > 0 ? true : false);
-    ui->checkBoxUnitTester->setChecked(unittester_enabled > 0 ? true : false);
-    ui->checkBoxKeyCard->setChecked((machineHasIsa && (novell_keycard_enabled > 0)) ? true : false);
+    if (!machineHasIsa) {
+        ui->checkBoxISABugger->setChecked(false);
+        ui->checkBoxKeyCard->setChecked(false);
+    }
     /* Native power hardware must not overwrite the optional card preference. */
     ui->checkBoxSoftPower->setChecked(nativeSoftPower || (machineHasIsa && softpower_card_enabled));
 
+    const QVariant currentRtc = ui->comboBoxRTC->currentData();
+    const int preferredRtc = currentRtc.isValid() ? currentRtc.toInt() : isartc_type;
     scRTC->removeRows();
     ui->comboBoxRTC->clear();
-
-    for (uint8_t i = 0; i < ISAMEM_MAX; ++i) {
-        scMemExpCard[i]->removeRows();
-        if (auto *cb = findChild<QComboBox *>(QString("comboBoxMemExpCard%1").arg(i + 1)))
-            cb->clear();
-    }
-
-    for (uint8_t i = 0; i < ISAROM_MAX; ++i) {
-        scIsaRomCard[i]->removeRows();
-        if (auto *cb = findChild<QComboBox *>(QString("comboBoxIsaRomCard%1").arg(i + 1)))
-            cb->clear();
-    }
 
     int selectedRow = 0;
 
@@ -361,18 +378,20 @@ SettingsOtherPeripherals::onCurrentMachineChanged(int machineId)
 
         int row = rtcRows.add(rtc.name, rtc.id);
         scRTC->addDevice(rtc.dev, rtc.name);
-        if (rtc.id == isartc_type)
+        if (rtc.id == preferredRtc)
             selectedRow = row;
     }
     rtcRows.commit();
     ui->comboBoxRTC->setCurrentIndex(selectedRow);
-    ui->pushButtonConfigureRTC->setEnabled((isartc_type != 0) && isartc_has_config(isartc_type) && machineHasIsaOrSidecar);
+    const int rtc = ui->comboBoxRTC->currentData().toInt();
+    ui->pushButtonConfigureRTC->setEnabled(rtc != 0 && isartc_has_config(rtc) && machineHasIsaOrSidecar);
 
     // Memory Expansion Cards (shared UI: ISA or MCA boards depending on
     // the machine bus).  The isamem/mcamem databases and their config
     // globals remain separate; only the four dropdown slots are shared.
     const bool mca_bus = (machine_has_bus(machineId, MACHINE_BUS_MCA) > 0);
     const bool isa_bus = !mca_bus && hasIsaOrSidecarBus(machineId);
+    const int *preferredMemoryCards = mca_bus ? mcaMemoryCards : isaMemoryCards;
 
     QComboBox          *mem_cbox[ISAMEM_MAX]         = { 0 };
     QAbstractItemModel *mem_models[ISAMEM_MAX]       = { 0 };
@@ -380,12 +399,13 @@ SettingsOtherPeripherals::onCurrentMachineChanged(int machineId)
     int                 mem_selectedRows[ISAMEM_MAX] = { 0 };
 
     for (uint8_t i = 0; i < ISAMEM_MAX; ++i) {
+        scMemExpCard[i]->removeRows();
         mem_cbox[i]        = findChild<QComboBox *>(QString("comboBoxMemExpCard%1").arg(i + 1));
         mem_models[i]      = mem_cbox[i]->model();
         mem_removeRows_[i] = mem_models[i]->rowCount();
     }
 
-    static const QVector<Models::Device> none;
+    const QVector<Models::Device> none = { { 0, tr("None"), nullptr, true } };
     const auto &mem_cards = mca_bus ? Models::Devices(mcamem_get_device, mcamem_get_internal_name,
                                                       [](int c) -> int { return device_available(mcamem_get_device(c)); }, 0)
                           : isa_bus ? Models::Devices(isamem_get_device, isamem_get_internal_name,
@@ -396,26 +416,24 @@ SettingsOtherPeripherals::onCurrentMachineChanged(int machineId)
     for (const auto &card : mem_cards) {
         if (card.available && device_is_valid(card.dev, machineId)) {
             for (uint8_t i = 0; i < ISAMEM_MAX; ++i) {
-                int cur = mca_bus ? mcamem_type[i] : isamem_type[i];
                 int row = mem_rows[i].add(card.name, card.id);
                 scMemExpCard[i]->addDevice(card.dev, card.name);
 
-                if (card.id == cur)
+                if (card.id == preferredMemoryCards[i])
                     mem_selectedRows[i] = row - mem_removeRows_[i];
             }
         }
     }
 
     for (uint8_t i = 0; i < ISAMEM_MAX; ++i) {
+        const QSignalBlocker signalsBlocked(mem_cbox[i]);
         mem_rows[i].commit();
-        const device_t *seldev = mca_bus ? mcamem_get_device(mcamem_type[i]) : isamem_get_device(isamem_type[i]);
-        bool            hascfg = mca_bus ? (mcamem_has_config(mcamem_type[i]) != 0) : (isamem_has_config(isamem_type[i]) != 0);
-
         mem_models[i]->removeRows(0, mem_removeRows_[i]);
         mem_cbox[i]->setEnabled(mem_models[i]->rowCount() > 1);
-        mem_cbox[i]->setCurrentIndex(-1);
         mem_cbox[i]->setCurrentIndex(mem_selectedRows[i]);
-        findChild<QPushButton *>(QString("pushButtonConfigureMemExpCard%1").arg(i + 1))->setEnabled(device_is_valid(seldev, machineId) && hascfg);
+        const int type = mem_cbox[i]->currentData().toInt();
+        const bool hasConfig = mca_bus ? mcamem_has_config(type) != 0 : isamem_has_config(type) != 0;
+        findChild<QPushButton *>(QString("pushButtonConfigureMemExpCard%1").arg(i + 1))->setEnabled((mca_bus || isa_bus) && hasConfig);
     }
 
     // ISA ROM Expansion Cards
@@ -423,9 +441,13 @@ SettingsOtherPeripherals::onCurrentMachineChanged(int machineId)
     QAbstractItemModel *isarom_models[ISAROM_MAX]       = { 0 };
     int                 isarom_removeRows_[ISAROM_MAX]  = { 0 };
     int                 isarom_selectedRows[ISAROM_MAX] = { 0 };
+    int                 preferredRomCards[ISAROM_MAX];
 
     for (uint8_t i = 0; i < ISAROM_MAX; ++i) {
+        scIsaRomCard[i]->removeRows();
         isarom_cbox[i]        = findChild<QComboBox *>(QString("comboBoxIsaRomCard%1").arg(i + 1));
+        const QVariant current = isarom_cbox[i]->currentData();
+        preferredRomCards[i] = current.isValid() ? current.toInt() : isarom_type[i];
         isarom_models[i]      = isarom_cbox[i]->model();
         isarom_removeRows_[i] = isarom_models[i]->rowCount();
     }
@@ -437,19 +459,20 @@ SettingsOtherPeripherals::onCurrentMachineChanged(int machineId)
                 int row = isarom_rows[i].add(card.name, card.id);
                 scIsaRomCard[i]->addDevice(card.dev, card.name);
 
-                if (card.id == isarom_type[i])
+                if (card.id == preferredRomCards[i])
                     isarom_selectedRows[i] = row - isarom_removeRows_[i];
             }
         }
     }
 
     for (uint8_t i = 0; i < ISAROM_MAX; ++i) {
+        const QSignalBlocker signalsBlocked(isarom_cbox[i]);
         isarom_rows[i].commit();
         isarom_models[i]->removeRows(0, isarom_removeRows_[i]);
         isarom_cbox[i]->setEnabled(isarom_models[i]->rowCount() > 1);
-        isarom_cbox[i]->setCurrentIndex(-1);
         isarom_cbox[i]->setCurrentIndex(isarom_selectedRows[i]);
-        findChild<QPushButton *>(QString("pushButtonConfigureIsaRomCard%1").arg(i + 1))->setEnabled((isarom_type[i] != 0) && isarom_has_config(isarom_type[i]) && machineHasIsaOrSidecar);
+        const int type = isarom_cbox[i]->currentData().toInt();
+        findChild<QPushButton *>(QString("pushButtonConfigureIsaRomCard%1").arg(i + 1))->setEnabled(type != 0 && isarom_has_config(type) && machineHasIsaOrSidecar);
     }
 }
 
@@ -494,7 +517,13 @@ SettingsOtherPeripherals::changed()
     has_changed |= vfioChanged();
 #endif
 
-    return has_changed ? (SETTINGS_CHANGED | SETTINGS_REQUIRE_HARD_RESET) : 0;
+    return (has_changed ? (SETTINGS_CHANGED | SETTINGS_REQUIRE_HARD_RESET) : 0) | pcmcia->changed();
+}
+
+int
+SettingsOtherPeripherals::pcmciaCard(int s) const
+{
+    return pcmcia->socketCard(s);
 }
 
 void
@@ -505,6 +534,7 @@ SettingsOtherPeripherals::restore()
 void
 SettingsOtherPeripherals::save(int soft)
 {
+    pcmcia->save(soft);
     if (soft)
         return;
 
@@ -552,7 +582,8 @@ SettingsOtherPeripherals::on_comboBoxRTC_currentIndexChanged(int index)
     if (index < 0)
         return;
 
-    ui->pushButtonConfigureRTC->setEnabled((index != 0) && isartc_has_config(index) && hasIsaOrSidecarBus(machineId));
+    const int type = ui->comboBoxRTC->currentData().toInt();
+    ui->pushButtonConfigureRTC->setEnabled((type != 0) && isartc_has_config(type) && hasIsaOrSidecarBus(machineId));
 }
 
 void
@@ -582,7 +613,8 @@ SettingsOtherPeripherals::on_comboBoxMemExpCard1_currentIndexChanged(int index)
         return;
 
     const bool mca_bus = (machine_has_bus(machineId, MACHINE_BUS_MCA) > 0);
-    ui->pushButtonConfigureMemExpCard1->setEnabled(device_is_valid(memexp_slot_device(index, mca_bus), machineId) && memexp_slot_has_config(index, mca_bus));
+    const int  type    = ui->comboBoxMemExpCard1->currentData().toInt();
+    ui->pushButtonConfigureMemExpCard1->setEnabled(device_is_valid(memexp_slot_device(type, mca_bus), machineId) && memexp_slot_has_config(type, mca_bus));
 }
 
 void
@@ -599,7 +631,8 @@ SettingsOtherPeripherals::on_comboBoxMemExpCard2_currentIndexChanged(int index)
         return;
 
     const bool mca_bus = (machine_has_bus(machineId, MACHINE_BUS_MCA) > 0);
-    ui->pushButtonConfigureMemExpCard2->setEnabled(device_is_valid(memexp_slot_device(index, mca_bus), machineId) && memexp_slot_has_config(index, mca_bus));
+    const int  type    = ui->comboBoxMemExpCard2->currentData().toInt();
+    ui->pushButtonConfigureMemExpCard2->setEnabled(device_is_valid(memexp_slot_device(type, mca_bus), machineId) && memexp_slot_has_config(type, mca_bus));
 }
 
 void
@@ -616,7 +649,8 @@ SettingsOtherPeripherals::on_comboBoxMemExpCard3_currentIndexChanged(int index)
         return;
 
     const bool mca_bus = (machine_has_bus(machineId, MACHINE_BUS_MCA) > 0);
-    ui->pushButtonConfigureMemExpCard3->setEnabled(device_is_valid(memexp_slot_device(index, mca_bus), machineId) && memexp_slot_has_config(index, mca_bus));
+    const int  type    = ui->comboBoxMemExpCard3->currentData().toInt();
+    ui->pushButtonConfigureMemExpCard3->setEnabled(device_is_valid(memexp_slot_device(type, mca_bus), machineId) && memexp_slot_has_config(type, mca_bus));
 }
 
 void
@@ -633,7 +667,8 @@ SettingsOtherPeripherals::on_comboBoxMemExpCard4_currentIndexChanged(int index)
         return;
 
     const bool mca_bus = (machine_has_bus(machineId, MACHINE_BUS_MCA) > 0);
-    ui->pushButtonConfigureMemExpCard4->setEnabled(device_is_valid(memexp_slot_device(index, mca_bus), machineId) && memexp_slot_has_config(index, mca_bus));
+    const int  type    = ui->comboBoxMemExpCard4->currentData().toInt();
+    ui->pushButtonConfigureMemExpCard4->setEnabled(device_is_valid(memexp_slot_device(type, mca_bus), machineId) && memexp_slot_has_config(type, mca_bus));
 }
 
 void
@@ -649,7 +684,8 @@ SettingsOtherPeripherals::on_comboBoxIsaRomCard1_currentIndexChanged(int index)
     if (index < 0)
         return;
 
-    ui->pushButtonConfigureIsaRomCard1->setEnabled((index != 0) && isarom_has_config(index) && hasIsaOrSidecarBus(machineId));
+    const int type = ui->comboBoxIsaRomCard1->currentData().toInt();
+    ui->pushButtonConfigureIsaRomCard1->setEnabled((type != 0) && isarom_has_config(type) && hasIsaOrSidecarBus(machineId));
 }
 
 void
@@ -664,7 +700,8 @@ SettingsOtherPeripherals::on_comboBoxIsaRomCard2_currentIndexChanged(int index)
     if (index < 0)
         return;
 
-    ui->pushButtonConfigureIsaRomCard2->setEnabled((index != 0) && isarom_has_config(index) && hasIsaOrSidecarBus(machineId));
+    const int type = ui->comboBoxIsaRomCard2->currentData().toInt();
+    ui->pushButtonConfigureIsaRomCard2->setEnabled((type != 0) && isarom_has_config(type) && hasIsaOrSidecarBus(machineId));
 }
 
 void
@@ -679,7 +716,8 @@ SettingsOtherPeripherals::on_comboBoxIsaRomCard3_currentIndexChanged(int index)
     if (index < 0)
         return;
 
-    ui->pushButtonConfigureIsaRomCard3->setEnabled((index != 0) && isarom_has_config(index) && hasIsaOrSidecarBus(machineId));
+    const int type = ui->comboBoxIsaRomCard3->currentData().toInt();
+    ui->pushButtonConfigureIsaRomCard3->setEnabled((type != 0) && isarom_has_config(type) && hasIsaOrSidecarBus(machineId));
 }
 
 void
@@ -694,7 +732,8 @@ SettingsOtherPeripherals::on_comboBoxIsaRomCard4_currentIndexChanged(int index)
     if (index < 0)
         return;
 
-    ui->pushButtonConfigureIsaRomCard4->setEnabled((index != 0) && isarom_has_config(index) && hasIsaOrSidecarBus(machineId));
+    const int type = ui->comboBoxIsaRomCard4->currentData().toInt();
+    ui->pushButtonConfigureIsaRomCard4->setEnabled((type != 0) && isarom_has_config(type) && hasIsaOrSidecarBus(machineId));
 }
 
 void

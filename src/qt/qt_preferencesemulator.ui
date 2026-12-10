@@ -79,14 +79,35 @@
     </widget>
    </item>
    <item>
-    <widget class="QCheckBox" name="checkBoxFastForwardNewMachines">
-     <property name="toolTip">
-      <string>Only affects machines created from now on. Each machine can be changed in its settings, under Machine &gt; Performance.</string>
-     </property>
-     <property name="text">
-      <string>Start new machines in fast forward</string>
-     </property>
-    </widget>
+    <layout class="QHBoxLayout">
+     <item>
+      <widget class="QLabel" name="labelFfmpegExecutable">
+       <property name="text">
+        <string>FFmpeg executable:</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <widget class="FileField" name="fileFieldFfmpegExecutable" native="true">
+       <property name="toolTip">
+        <string>Leave blank to find FFmpeg on the system PATH.</string>
+       </property>
+      </widget>
+     </item>
+     <item>
+      <spacer name="horizontalSpacer">
+       <property name="orientation">
+        <enum>Qt::Horizontal</enum>
+       </property>
+       <property name="sizeHint" stdset="0">
+        <size>
+         <width>40</width>
+         <height>20</height>
+        </size>
+       </property>
+      </spacer>
+     </item>
+    </layout>
    </item>
    <item>
     <spacer name="verticalSpacer">
@@ -103,6 +124,14 @@
    </item>
   </layout>
  </widget>
+ <customwidgets>
+  <customwidget>
+   <class>FileField</class>
+   <extends>QWidget</extends>
+   <header>qt_filefield.hpp</header>
+   <container>1</container>
+  </customwidget>
+ </customwidgets>
  <resources/>
  <connections/>
 </ui>

@@ -20,16 +20,13 @@
 #ifndef EMU_AUTOMATION_H
 #define EMU_AUTOMATION_H
 
-/* Values returned by automation_run_state(). */
-#define AUTOMATION_FREE 0 /* no opinion: run with normal real-time pacing */
-#define AUTOMATION_HOLD 1 /* do not run the CPU */
-#define AUTOMATION_RUN  2 /* run the CPU now, without real-time pacing */
-
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 #ifdef USE_AUTOMATION
+struct monitor_t;
+
 extern char automation_path[1024];       /* unix:<path>, tcp:[host:]port, or bare (see doc) */
 extern char automation_token_file[1024]; /* TCP: where the per-run token is written */
 extern int  automation_start_held;
@@ -42,15 +39,14 @@ extern void automation_init(void);
 extern void automation_close(void);
 /* Called by the main loop on the CPU thread, once per scheduler pass. */
 extern void automation_poll(void);
-extern int  automation_run_state(void);
 /* Called by the main loop on the CPU thread after each pc_run(). */
 extern void automation_quantum(void);
 /* Called by the video core whenever a frame is handed to the renderer. */
-extern void automation_frame(int x, int y, int w, int h, int monitor_index);
+extern void automation_frame(int x, int y, int w, int h, struct monitor_t *monitor);
 /* Called by the CPU core on every reset (hard = 1 for power-on/hard reset). */
 extern void automation_reset(int hard);
 /* Called by the sound core with every block of a stream (any thread). */
-extern void automation_audio(int src, const void *buf, int size, int is_float);
+extern void automation_audio(int src, const void *buf, int size);
 /* For COM ports with the "automation" backend (char_automation.c), on the
    CPU thread; port is 1 for COM1. The buffers outlive the backend, which a
    hard reset closes and opens again. */
@@ -70,11 +66,10 @@ extern void automation_fatal(const char *msg);
 #    define automation_init()
 #    define automation_close()
 #    define automation_poll()
-#    define automation_run_state() AUTOMATION_FREE
 #    define automation_quantum()
-#    define automation_frame(x, y, w, h, monitor_index)
+#    define automation_frame(x, y, w, h, monitor)
 #    define automation_reset(hard)
-#    define automation_audio(src, buf, size, is_float)
+#    define automation_audio(src, buf, size)
 #    define automation_log_text(text, newline)
 #    define automation_fatal(msg)
 #endif

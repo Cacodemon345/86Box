@@ -10,9 +10,11 @@
  *
  * Authors: Joakim L. Gilje <jgilje@jgilje.net>
  *          Cacodemon345
+ *          Marcos Alves
  *
  *          Copyright 2021 Joakim L. Gilje
  *          Copyright 2021-2022 Cacodemon345
+ *          Copyright 2026 Marcos Alves
  */
 #include "qt_machinestatus.hpp"
 
@@ -33,14 +35,16 @@ extern "C" {
 #include <86box/rdisk.h>
 #include <86box/mo.h>
 #include <86box/scsi_tape.h>
+#include <86box/md.h>
 #include <86box/plat.h>
 #include <86box/machine.h>
 #include <86box/thread.h>
 #include <86box/network.h>
 #include <86box/mem.h>
 #include <86box/usb.h>
+#include <86box/pcmcia.h>
 #include <86box/ui.h>
-#include <86box/machine_status.h>
+#include <86box/indicator.h>
 #include <86box/config.h>
 #include <86box/board_led.h>
 #include <86box/runctl.h>
@@ -63,6 +67,7 @@ extern int          is_dynarec_active(void);
 #include "qt_soundgain.hpp"
 #include "qt_preferences.hpp"
 #include "qt_iconindicators.hpp"
+#include "qt_pccard_menu.hpp"
 
 #include <array>
 
@@ -126,13 +131,16 @@ struct Pixmaps {
     PixmapSetEmptyActive syquest;
     PixmapSetEmptyActive mo;
     PixmapSetEmptyActive tape;
+    PixmapSetEmptyActive md;
     PixmapSetActive      hd;
     PixmapSetEmptyActive net;
     PixmapSetEmpty       usb[USB_SLOTS];
     PixmapSetEmpty       usb_flash;
     PixmapSetEmpty       usb_port;
+    PixmapSetActive      usb_active;
     PixmapSetDisabled    sound;
     PixmapSetDisabled    dynarec;
+    PixmapSetDisabled    pccard;
 };
 
 struct StateActive {
@@ -390,6 +398,7 @@ struct MachineStatus::States {
         pixmaps.syquest.load(QIcon(":/settings/qt/icons/syquest.ico"));
         pixmaps.mo.load(QIcon(":/settings/qt/icons/mo.ico"));
         pixmaps.tape.load(QIcon(":/settings/qt/icons/tape.ico"));
+        pixmaps.md.load(QIcon(":/settings/qt/icons/mo.ico"));
         pixmaps.hd.load(QIcon(":/settings/qt/icons/hard_disk.ico"));
         pixmaps.net.load(QIcon(":/settings/qt/icons/network.ico"));
         /* One icon per USB device kind, named after the device; a flash
@@ -399,9 +408,11 @@ struct MachineStatus::States {
             pixmaps.usb[i].load(QIcon(QString(":/settings/qt/icons/%1.ico").arg(usb_slot_internal_name(i))));
         pixmaps.usb_flash.load(QIcon(":/settings/qt/icons/usb_flash.ico"));
         pixmaps.usb_port.load(QIcon(":/settings/qt/icons/usb_port.ico"));
+        pixmaps.usb_active.load(QIcon(":/settings/qt/icons/usb_port.ico"));
         pixmaps.sound.load(QIcon(":/settings/qt/icons/sound.ico"));
         pixmaps.dynarec.normal                          = QIcon(":/menuicons/qt/icons/recompiler.ico").pixmap(pixmap_size);
         pixmaps.dynarec.disabled                        = QIcon(":/menuicons/qt/icons/interpreter.ico").pixmap(pixmap_size);
+        pixmaps.pccard.load(QIcon(":/settings/qt/icons/pcmcia.ico"));
 
         cartridge[0].pixmaps = &pixmaps.cartridge;
         cartridge[1].pixmaps = &pixmaps.cartridge;
@@ -420,6 +431,9 @@ struct MachineStatus::States {
         }
         for (auto &t : tape) {
             t.pixmaps = &pixmaps.tape;
+        }
+        for (auto &m : md) {
+            m.pixmaps = &pixmaps.md;
         }
         for (auto &h : hdds) {
             h.pixmaps = &pixmaps.hd;
@@ -506,19 +520,39 @@ struct MachineStatus::States {
         }
     }
 
-    std::array<StateEmpty, 2>                  cartridge;
+    /* The USB icon lights like a disk icon: green for data from a device,
+       red for data to one, both when both happened since the last tick. */
+    void setUsbActivity(int bits)
+    {
+        const PixmapSetActive &set = pixmaps.usb_active;
+
+        if (!usb)
+            return;
+        if ((bits & USB_ACTIVITY_IN) && (bits & USB_ACTIVITY_OUT))
+            usb->setPixmapIfChanged(set.read_write_active);
+        else if (bits & USB_ACTIVITY_OUT)
+            usb->setPixmapIfChanged(set.write_active);
+        else if (bits & USB_ACTIVITY_IN)
+            usb->setPixmapIfChanged(set.active);
+        else
+            usb->setPixmapIfChanged(set.normal);
+    }
+
+    std::array<StateEmpty, CART_NUM>           cartridge;
     StateEmptyActive                           cassette;
     std::array<StateEmptyActive, FDD_NUM>      fdd;
     std::array<StateEmptyActive, CDROM_NUM>    cdrom;
     std::array<StateEmptyActive, RDISK_NUM>    rdisk;
     std::array<StateEmptyActive, MO_NUM>       mo;
     std::array<StateEmptyActive, TAPE_NUM>     tape;
-    std::array<StateActive, HDD_BUS_USB>       hdds;
-    std::array<StateEmptyActive, NET_CARD_MAX> net;
+    std::array<StateEmptyActive, MD_NUM>       md;
+    std::array<StateActive, HDD_BUS_MAX>       hdds;
+    std::array<StateEmptyActive, NET_CONF_MAX> net; /* then a PC Card NIC per socket */
     std::unique_ptr<ClickableLabel>            usb;
     std::unique_ptr<QMenu>                     usbMenu;
     std::unique_ptr<ClickableLabel>            sound;
     std::unique_ptr<ClickableLabel>            dynarec;
+    std::unique_ptr<ClickableLabel>            pccard;
     std::unique_ptr<QLabel>                    text;
 
     std::array<std::unique_ptr<QLabel>, BOARD_LED_MAX> board_leds;
@@ -550,6 +584,33 @@ MachineStatus::setDynarecMenu(QMenu *menu)
     dynarecMenu = menu;
 }
 
+/* The PC Card icon, with the sockets' menu behind it. */
+void
+MachineStatus::setPcCardMenu(PcCardMenu *menu)
+{
+    if (pcCardMenu == menu)
+        return;
+    pcCardMenu = menu;
+    connect(menu, &PcCardMenu::changed, this, [this]() {
+        updatePcCardIcon();
+        /* A card went in or came out: a network card's icon, or a SCSI card's
+           drives, come or go with it. */
+        ui_sb_update_panes();
+    });
+}
+
+void
+MachineStatus::updatePcCardIcon()
+{
+    if (!d->pccard || !pcCardMenu)
+        return;
+    bool any = false;
+    for (int s = 0; s < PCMCIA_SOCKETS; s++)
+        any |= (pcmcia_card_type[s] > 0);
+    d->pccard->setPixmap(any ? d->pixmaps.pccard.normal : d->pixmaps.pccard.disabled);
+    d->pccard->setToolTip(pcCardMenu->toolTip());
+}
+
 bool
 MachineStatus::hasCassette()
 {
@@ -566,6 +627,33 @@ bool
 MachineStatus::hasSCSI()
 {
     return (machine_has_flags(machine, MACHINE_SCSI) > 0) || other_scsi_present;
+}
+
+/* Any SCSI bus at all -- the machine's, a SCSI card's, or that of a SCSI PC
+   Card in a socket (the APA-1460), whose drives belong in the status bar and
+   the Media menu too. */
+bool
+MachineStatus::hasAnySCSI()
+{
+    if (hasSCSI())
+        return true;
+    for (int i = 0; i < SCSI_CARD_MAX; i++) {
+        if (scsi_card_current[i] != 0)
+            return true;
+    }
+    return pcmciaHasSCSI();
+}
+
+bool
+MachineStatus::pcmciaHasSCSI()
+{
+    if (!pcmcia_enabled)
+        return false;
+    for (int s = 0; s < PCMCIA_SOCKETS; s++) {
+        if (pcmcia_card_is_scsi(pcmcia_card_type[s]))
+            return true;
+    }
+    return false;
 }
 
 void
@@ -593,9 +681,7 @@ MachineStatus::iterateCDROM(const std::function<void(int)> &cb)
 //            !hdc_name.startsWith(QStringLiteral("jride")) &&
             !hdc_name.startsWith(QStringLiteral("mcide")))
             continue;
-        if ((cdrom[i].bus_type == CDROM_BUS_SCSI) && !hasSCSI() &&
-            (scsi_card_current[0] == 0) && (scsi_card_current[1] == 0) &&
-            (scsi_card_current[2] == 0) && (scsi_card_current[3] == 0))
+        if ((cdrom[i].bus_type == CDROM_BUS_SCSI) && !hasAnySCSI())
             continue;
         if ((cdrom[i].bus_type == CDROM_BUS_SONY || cdrom[i].bus_type == CDROM_BUS_CM100 || cdrom[i].bus_type == CDROM_BUS_PHILIPS || cdrom[i].bus_type == CDROM_BUS_HITACHI || cdrom[i].bus_type == CDROM_BUS_MITSUMI || cdrom[i].bus_type == CDROM_BUS_MKE) && (cdrom_interface_current == 0) &&
             !((cdrom[i].bus_type == CDROM_BUS_MITSUMI) && (machines[machine].init == machine_at_tandy_vis_init)) &&
@@ -620,9 +706,7 @@ MachineStatus::iterateRDisk(const std::function<void(int)> &cb)
 //            !hdc_name.startsWith(QStringLiteral("jride")) &&
             !hdc_name.startsWith(QStringLiteral("mcide")))
             continue;
-        if ((rdisk_drives[i].bus_type == RDISK_BUS_SCSI) && !hasSCSI() &&
-            (scsi_card_current[0] == 0) && (scsi_card_current[1] == 0) &&
-            (scsi_card_current[2] == 0) && (scsi_card_current[3] == 0))
+        if ((rdisk_drives[i].bus_type == RDISK_BUS_SCSI) && !hasAnySCSI())
             continue;
         if (rdisk_drives[i].bus_type != 0) {
             cb(i);
@@ -642,9 +726,7 @@ MachineStatus::iterateMO(const std::function<void(int)> &cb)
 //            !hdc_name.startsWith(QStringLiteral("jride")) &&
             !hdc_name.startsWith(QStringLiteral("mcide")))
             continue;
-        if ((mo_drives[i].bus_type == MO_BUS_SCSI) && !hasSCSI() &&
-            (scsi_card_current[0] == 0) && (scsi_card_current[1] == 0) &&
-            (scsi_card_current[2] == 0) && (scsi_card_current[3] == 0))
+        if ((mo_drives[i].bus_type == MO_BUS_SCSI) && !hasAnySCSI())
             continue;
         if (mo_drives[i].bus_type != 0) {
             cb(i);
@@ -664,9 +746,7 @@ MachineStatus::iterateTape(const std::function<void(int)> &cb)
 //            !hdc_name.startsWith(QStringLiteral("jride")) &&
             !hdc_name.startsWith(QStringLiteral("mcide")))
             continue;
-        if ((tape_drives[i].bus_type == TAPE_BUS_SCSI) && !hasSCSI() &&
-            (scsi_card_current[0] == 0) && (scsi_card_current[1] == 0) &&
-            (scsi_card_current[2] == 0) && (scsi_card_current[3] == 0))
+        if ((tape_drives[i].bus_type == TAPE_BUS_SCSI) && !hasAnySCSI())
             continue;
         /* A parallel-port tape needs the port it sits on to exist. */
         if ((tape_drives[i].bus_type == TAPE_BUS_LPT) &&
@@ -679,12 +759,26 @@ MachineStatus::iterateTape(const std::function<void(int)> &cb)
 }
 
 void
+MachineStatus::iterateMD(const std::function<void(int)> &cb)
+{
+    for (size_t i = 0; i < MD_NUM; i++) {
+        if ((md_drives[i].bus_type == MD_BUS_SCSI) && hasAnySCSI())
+            cb(i);
+    }
+}
+
+void
 MachineStatus::iterateNIC(const std::function<void(int)> &cb)
 {
     for (int i = 0; i < NET_CARD_MAX; i++) {
         if (network_dev_available(i)) {
             cb(i);
         }
+    }
+    /* A PC network card: its socket's link, after the Network settings' four. */
+    for (int s = 0; s < PCMCIA_SOCKETS; s++) {
+        if (pcmcia_enabled && pcmcia_card_is_network(pcmcia_card_type[s]))
+            cb(NET_CARD_MAX + s);
     }
 }
 
@@ -709,33 +803,35 @@ MachineStatus::refreshEmptyIcons()
     if (!sbar_initialized)
         return;
 
-    for (size_t i = 0; i < FDD_NUM; ++i) {
-        d->fdd[i].setEmpty(machine_status.fdd[i].empty);
-        d->fdd[i].setWriteProtected(machine_status.fdd[i].write_prot);
-    }
+    const auto showEmpty = [](auto &icon, indicator_kind_t kind, int i) {
+        icon.setEmpty(indicator_get(kind, i) & IND_EMPTY);
+    };
+    const auto showEmptyWp = [](auto &icon, indicator_kind_t kind, int i) {
+        const uint32_t f = indicator_get(kind, i);
+        icon.setEmpty(f & IND_EMPTY);
+        icon.setWriteProtected(f & IND_WRITE_PROTECT);
+    };
+
+    for (size_t i = 0; i < FDD_NUM; ++i)
+        showEmptyWp(d->fdd[i], IND_FLOPPY, i);
     for (size_t i = 0; i < CDROM_NUM; ++i)
-        d->cdrom[i].setEmpty(machine_status.cdrom[i].empty);
-    for (size_t i = 0; i < RDISK_NUM; i++) {
-        d->rdisk[i].setEmpty(machine_status.rdisk[i].empty);
-        d->rdisk[i].setWriteProtected(machine_status.rdisk[i].write_prot);
-    }
-    for (size_t i = 0; i < MO_NUM; i++) {
-        d->mo[i].setEmpty(machine_status.mo[i].empty);
-        d->mo[i].setWriteProtected(machine_status.mo[i].write_prot);
-    }
-    for (size_t i = 0; i < TAPE_NUM; i++) {
-        d->tape[i].setEmpty(machine_status.tape[i].empty);
-        d->tape[i].setWriteProtected(machine_status.tape[i].write_prot);
-    }
+        showEmpty(d->cdrom[i], IND_CDROM, i);
+    for (size_t i = 0; i < RDISK_NUM; i++)
+        showEmptyWp(d->rdisk[i], IND_RDISK, i);
+    for (size_t i = 0; i < MO_NUM; i++)
+        showEmptyWp(d->mo[i], IND_MO, i);
+    for (size_t i = 0; i < TAPE_NUM; i++)
+        showEmptyWp(d->tape[i], IND_TAPE, i);
+    for (size_t i = 0; i < MD_NUM; i++)
+        showEmptyWp(d->md[i], IND_MD, i);
 
-    d->cassette.setEmpty(machine_status.cassette.empty);
-    d->cassette.setWriteProtected(machine_status.cassette.write_prot);
+    showEmptyWp(d->cassette, IND_CASSETTE, 0);
 
-    for (size_t i = 0; i < NET_CARD_MAX; i++)
-        d->net[i].setEmpty(machine_status.net[i].empty);
+    for (size_t i = 0; i < NET_CONF_MAX; i++)
+        showEmpty(d->net[i], IND_NETWORK, i);
 
-    for (int i = 0; i < 2; ++i)
-        d->cartridge[i].setEmpty(machine_status.cartridge[i].empty);
+    for (int i = 0; i < CART_NUM; ++i)
+        showEmpty(d->cartridge[i], IND_CARTRIDGE, i);
 }
 
 void
@@ -795,69 +891,47 @@ MachineStatus::refreshIcons()
                                                      tr("Dynamic recompiler is inactive"));
     }
 
+    /* The USB activity bits are taken on every tick, also while the light is
+       off, so switching it back on does not show stale activity. */
+    if (d->usb) {
+        const int bits = usb_activity_take();
+        d->setUsbActivity((update_icons && usb_activity) ? bits : 0);
+    }
+
     /* Check if icons should show activity. */
     if (!update_icons)
         return;
 
-    if (cassette_enable) {
-        d->cassette.setWriteActive(machine_status.cassette.write_active);
-        d->cassette.setActive(machine_status.cassette.active);
-    }
+    /* Shows an icon's read and write access. Latched kinds are cleared once
+       shown, so a short burst stays visible for a whole tick. */
+    const auto showActivity = [](auto &icon, indicator_kind_t kind, int i, bool latched) {
+        const uint32_t f = latched ? indicator_take(kind, i, IND_ACCESS) : indicator_get(kind, i);
+        icon.setActive(f & IND_READ);
+        icon.setWriteActive(f & IND_WRITE);
+    };
 
-    for (size_t i = 0; i < FDD_NUM; ++i) {
-        d->fdd[i].setActive(machine_status.fdd[i].active);
-        d->fdd[i].setWriteActive(machine_status.fdd[i].write_active);
-    }
+    if (cassette_enable)
+        showActivity(d->cassette, IND_CASSETTE, 0, false);
+
+    for (size_t i = 0; i < FDD_NUM; ++i)
+        showActivity(d->fdd[i], IND_FLOPPY, i, false);
     for (size_t i = 0; i < CDROM_NUM; ++i) {
-        d->cdrom[i].setActive(machine_status.cdrom[i].active);
-        d->cdrom[i].setWriteActive(machine_status.cdrom[i].write_active);
+        showActivity(d->cdrom[i], IND_CDROM, i, true);
         d->cdrom[i].setPlay(cdrom_is_playing(i));
         d->cdrom[i].setPause(cdrom_is_paused(i));
-        if (machine_status.cdrom[i].active) {
-            ui_sb_update_icon(SB_CDROM | i, 0);
-        }
-        if (machine_status.cdrom[i].write_active) {
-            ui_sb_update_icon_write(SB_CDROM | i, 0);
-        }
     }
-    for (size_t i = 0; i < RDISK_NUM; i++) {
-        d->rdisk[i].setActive(machine_status.rdisk[i].active);
-        d->rdisk[i].setWriteActive(machine_status.rdisk[i].write_active);
-        if (machine_status.rdisk[i].active)
-            ui_sb_update_icon(SB_RDISK | i, 0);
-        if (machine_status.rdisk[i].write_active)
-            ui_sb_update_icon_write(SB_RDISK | i, 0);
-    }
-    for (size_t i = 0; i < MO_NUM; i++) {
-        d->mo[i].setActive(machine_status.mo[i].active);
-        d->mo[i].setWriteActive(machine_status.mo[i].write_active);
-        if (machine_status.mo[i].active)
-            ui_sb_update_icon(SB_MO | i, 0);
-        if (machine_status.mo[i].write_active)
-            ui_sb_update_icon_write(SB_MO | i, 0);
-    }
-    for (size_t i = 0; i < TAPE_NUM; i++) {
-        d->tape[i].setActive(machine_status.tape[i].active);
-        d->tape[i].setWriteActive(machine_status.tape[i].write_active);
-        if (machine_status.tape[i].active)
-            ui_sb_update_icon(SB_TAPE | i, 0);
-        if (machine_status.tape[i].write_active)
-            ui_sb_update_icon_write(SB_TAPE | i, 0);
-    }
-
-    for (size_t i = 0; i < HDD_BUS_USB; i++) {
-        d->hdds[i].setActive(machine_status.hdd[i].active);
-        d->hdds[i].setWriteActive(machine_status.hdd[i].write_active);
-        if (machine_status.hdd[i].active)
-            ui_sb_update_icon(SB_HDD | i, 0);
-        if (machine_status.hdd[i].write_active)
-            ui_sb_update_icon_write(SB_HDD | i, 0);
-    }
-
-    for (size_t i = 0; i < NET_CARD_MAX; i++) {
-        d->net[i].setActive(machine_status.net[i].active);
-        d->net[i].setWriteActive(machine_status.net[i].write_active);
-    }
+    for (size_t i = 0; i < RDISK_NUM; i++)
+        showActivity(d->rdisk[i], IND_RDISK, i, true);
+    for (size_t i = 0; i < MO_NUM; i++)
+        showActivity(d->mo[i], IND_MO, i, true);
+    for (size_t i = 0; i < TAPE_NUM; i++)
+        showActivity(d->tape[i], IND_TAPE, i, true);
+    for (size_t i = 0; i < MD_NUM; i++)
+        showActivity(d->md[i], IND_MD, i, true);
+    for (size_t i = 0; i < HDD_BUS_MAX; i++)
+        showActivity(d->hdds[i], IND_HDD, i, true);
+    for (size_t i = 0; i < NET_CONF_MAX; i++)
+        showActivity(d->net[i], IND_NETWORK, i, false);
 }
 
 void
@@ -883,6 +957,10 @@ MachineStatus::clearActivity()
         tape.setActive(false);
         tape.setWriteActive(false);
     }
+    for (auto &md : d->md) {
+        md.setActive(false);
+        md.setWriteActive(false);
+    }
     for (auto &hdd : d->hdds) {
         hdd.setActive(false);
         hdd.setWriteActive(false);
@@ -891,6 +969,7 @@ MachineStatus::clearActivity()
         net.setActive(false);
         net.setWriteActive(false);
     }
+    d->setUsbActivity(0);
 }
 
 void
@@ -901,6 +980,7 @@ MachineStatus::refresh(QStatusBar *sbar)
     bool has_esdi = machine_has_flags(machine, MACHINE_ESDI) > 0;
 
     int c_mfm   = hdd_count(HDD_BUS_MFM);
+    int c_sasi  = hdd_count(HDD_BUS_SASI);
     int c_esdi  = hdd_count(HDD_BUS_ESDI);
     int c_xta   = hdd_count(HDD_BUS_XTA);
     int c_ide   = hdd_count(HDD_BUS_IDE);
@@ -908,7 +988,7 @@ MachineStatus::refresh(QStatusBar *sbar)
     int c_scsi  = hdd_count(HDD_BUS_SCSI);
 
     sbar->removeWidget(d->cassette.label.get());
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < CART_NUM; ++i) {
         sbar->removeWidget(d->cartridge[i].label.get());
     }
     for (size_t i = 0; i < FDD_NUM; ++i) {
@@ -926,10 +1006,13 @@ MachineStatus::refresh(QStatusBar *sbar)
     for (size_t i = 0; i < TAPE_NUM; i++) {
         sbar->removeWidget(d->tape[i].label.get());
     }
-    for (size_t i = 0; i < HDD_BUS_USB; i++) {
-        sbar->removeWidget(d->hdds[i].label.get());
+    for (size_t i = 0; i < MD_NUM; i++) {
+        sbar->removeWidget(d->md[i].label.get());
     }
-    for (size_t i = 0; i < NET_CARD_MAX; i++) {
+    for (const auto &hdd : d->hdds) {
+        sbar->removeWidget(hdd.label.get());
+    }
+    for (size_t i = 0; i < NET_CONF_MAX; i++) {
         sbar->removeWidget(d->net[i].label.get());
     }
     sbar->removeWidget(d->usb.get());
@@ -941,6 +1024,7 @@ MachineStatus::refresh(QStatusBar *sbar)
         sbar->removeWidget(d->board_leds[i].get());
         d->board_leds[i].reset();
     }
+    sbar->removeWidget(d->pccard.get());
 
     if (cassette_enable) {
         d->cassette.label = std::make_unique<ClickableLabel>();
@@ -964,7 +1048,7 @@ MachineStatus::refresh(QStatusBar *sbar)
     }
 
     if (machine_has_cartridge(machine)) {
-        for (int i = 0; i < 2; ++i) {
+        for (int i = 0; i < CART_NUM; ++i) {
             d->cartridge[i].label = std::make_unique<ClickableLabel>();
             d->cartridge[i].setEmpty(QString(cart_fns[i]).isEmpty());
             d->cartridge[i].refresh();
@@ -985,7 +1069,7 @@ MachineStatus::refresh(QStatusBar *sbar)
         int t = fdd_get_type(drv);
         if (t == 0)
             d->fdd[i].pixmaps = &d->pixmaps.floppy_disabled;
-        else if ((t >= 1) && (t <= 6))
+        else if (fdd_is_525(drv))
             d->fdd[i].pixmaps = &d->pixmaps.floppy_525;
         else
             d->fdd[i].pixmaps = &d->pixmaps.floppy_35;
@@ -1121,6 +1205,29 @@ MachineStatus::refresh(QStatusBar *sbar)
         sbar->addWidget(d->tape[i].label.get());
     });
 
+    iterateMD([this, sbar](int i) {
+        d->md[i].label = std::make_unique<ClickableLabel>();
+        d->md[i].setEmpty(QString(md_drives[i].image_path).isEmpty());
+        if (QString(md_drives[i].image_path).isEmpty())
+            d->md[i].setWriteProtected(false);
+        else if (QString(md_drives[i].image_path).left(5) == "wp://")
+            d->md[i].setWriteProtected(true);
+        else
+            d->md[i].setWriteProtected(md_drives[i].read_only);
+        d->md[i].setActive(false);
+        d->md[i].setWriteActive(false);
+        d->md[i].refresh();
+        connect((ClickableLabel *) d->md[i].label.get(), &ClickableLabel::clicked, [i](QPoint pos) {
+            MediaMenu::ptr->mdMenus[i]->popup(pos - QPoint(0, MediaMenu::ptr->mdMenus[i]->sizeHint().height()));
+        });
+        connect((ClickableLabel *) d->md[i].label.get(), &ClickableLabel::dropped, [i](QString str) {
+            MediaMenu::ptr->mdMount(i, str, false);
+        });
+        d->md[i].label->setToolTip(MediaMenu::ptr->mdMenus[i]->toolTip());
+        d->md[i].label->setAcceptDrops(true);
+        sbar->addWidget(d->md[i].label.get());
+    });
+
     iterateNIC([this, sbar](int i) {
         d->net[i].label = std::make_unique<ClickableLabel>();
         d->net[i].setEmpty(!network_is_connected(i));
@@ -1149,7 +1256,7 @@ MachineStatus::refresh(QStatusBar *sbar)
             QTimer::singleShot(0, d->usbMenu.get(), [this] { d->releaseUsbMenu(); });
         });
         d->usb = std::make_unique<ClickableLabel>();
-        d->usb->setPixmap(d->pixmaps.usb_port.normal);
+        d->usb->setPixmapIfChanged(d->pixmaps.usb_active.normal);
         d->usb->setToolTip(tr("USB"));
         connect(d->usb.get(), &ClickableLabel::clicked, this, [this](QPoint pos) {
             d->popupUsbMenu(pos);
@@ -1174,6 +1281,23 @@ MachineStatus::refresh(QStatusBar *sbar)
         }
         d->hdds[HDD_BUS_MFM].label->setToolTip(tooltip);
         sbar->addWidget(d->hdds[HDD_BUS_MFM].label.get());
+    }
+    bus_owner_t sasi_owner;
+    if (c_sasi > 0 && hdc_plan(&sasi_owner, HDD_BUS_SASI, machine, hdc_current)) {
+        auto &sasi = d->hdds[HDD_BUS_SASI];
+        sasi.label = std::make_unique<QLabel>();
+        sasi.setActive(false);
+        sasi.setWriteActive(false);
+        sasi.refresh();
+        QString tooltip = tr("Hard disk (%1)").arg("SASI");
+        for (int i = 0; i < HDD_NUM; i++) {
+            if (hdd[i].bus_type == HDD_BUS_SASI && hdd[i].fn[0] != 0) {
+                tooltip.append(QString("\n\nUnit %1: %2")
+                                   .arg(QString::number(hdd[i].sasi_channel), QString::fromUtf8(hdd[i].fn)));
+            }
+        }
+        sasi.label->setToolTip(tooltip);
+        sbar->addWidget(sasi.label.get());
     }
     if ((has_esdi || (hdc_name.left(4) == QStringLiteral("esdi"))) && (c_esdi > 0)) {
         d->hdds[HDD_BUS_ESDI].label = std::make_unique<QLabel>();
@@ -1244,10 +1368,7 @@ MachineStatus::refresh(QStatusBar *sbar)
             sbar->addWidget(d->hdds[HDD_BUS_ATAPI].label.get());
         }
     }
-    if ((hasSCSI() ||
-        (scsi_card_current[0] != 0) || (scsi_card_current[1] != 0) ||
-        (scsi_card_current[2] != 0) || (scsi_card_current[3] != 0)) &&
-        (c_scsi > 0)) {
+    if (hasAnySCSI() && (c_scsi > 0)) {
         d->hdds[HDD_BUS_SCSI].label = std::make_unique<QLabel>();
         d->hdds[HDD_BUS_SCSI].setActive(false);
         d->hdds[HDD_BUS_SCSI].setWriteActive(false);
@@ -1270,6 +1391,19 @@ MachineStatus::refresh(QStatusBar *sbar)
         d->board_leds[i]->setPixmap(d->board_led_shown[i] ? d->board_led_on : d->board_led_off);
         d->board_leds[i]->setToolTip((board_led_count() > 1) ? tr("Board LED %1").arg(i + 1) : tr("Board LED"));
         sbar->addWidget(d->board_leds[i].get());
+    }
+
+    /* The PC Card icon, while a PC Card controller is fitted: a click opens
+       the sockets' menu. */
+    d->pccard.reset();
+    if (pcmcia_enabled && pcCardMenu) {
+        d->pccard = std::make_unique<ClickableLabel>();
+        connect(d->pccard.get(), &ClickableLabel::clicked, this, [this](QPoint pos) {
+            QMenu *m = this->pcCardMenu->menu();
+            m->popup(pos - QPoint(0, m->sizeHint().height()));
+        });
+        sbar->addWidget(d->pccard.get());
+        updatePcCardIcon();
     }
 
     d->sound = std::make_unique<ClickableLabel>();
@@ -1359,6 +1493,10 @@ MachineStatus::updateTip(int tag)
         case SB_TAPE:
             if (d->tape[item].label && MediaMenu::ptr->tapeMenus[item])
                 d->tape[item].label->setToolTip(MediaMenu::ptr->tapeMenus[item]->toolTip());
+            break;
+        case SB_MD:
+            if (d->md[item].label && MediaMenu::ptr->mdMenus[item])
+                d->md[item].label->setToolTip(MediaMenu::ptr->mdMenus[item]->toolTip());
             break;
         case SB_HDD:
             break;

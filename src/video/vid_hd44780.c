@@ -107,8 +107,7 @@ typedef struct hd44780_t {
     int palette;
     int dot_size;
 
-    int        monitor_index;
-    int        prev_monitor_index;
+    monitor_t *monitor;
     int        render_w;
     int        render_h;
     int        x_offset;
@@ -185,7 +184,7 @@ static const uint8_t hd44780_font_a00[256][8] = {
     { 0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08, 0x00 },
     { 0x0e, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04, 0x00 },
     { 0x0e, 0x11, 0x01, 0x0d, 0x15, 0x15, 0x0e, 0x00 },
-    { 0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11, 0x00 },
+    { 0x0e, 0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x00 },
     { 0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e, 0x00 },
     { 0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e, 0x00 },
     { 0x1c, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1c, 0x00 },
@@ -194,7 +193,7 @@ static const uint8_t hd44780_font_a00[256][8] = {
     { 0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f, 0x00 },
     { 0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11, 0x00 },
     { 0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e, 0x00 },
-    { 0x0e, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0c, 0x00 },
+    { 0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0c, 0x00 },
     { 0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11, 0x00 },
     { 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f, 0x00 },
     { 0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11, 0x00 },
@@ -228,7 +227,7 @@ static const uint8_t hd44780_font_a00[256][8] = {
     { 0x04, 0x00, 0x0c, 0x04, 0x04, 0x04, 0x0e, 0x00 },
     { 0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0c, 0x00 },
     { 0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12, 0x00 },
-    { 0x0c, 0x04, 0x04, 0x04, 0x04, 0x04, 0x1f, 0x00 },
+    { 0x0c, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e, 0x00 },
     { 0x00, 0x00, 0x1a, 0x15, 0x15, 0x11, 0x11, 0x00 },
     { 0x00, 0x00, 0x16, 0x19, 0x11, 0x11, 0x11, 0x00 },
     { 0x00, 0x00, 0x0e, 0x11, 0x11, 0x11, 0x0e, 0x00 },
@@ -289,7 +288,7 @@ static const uint8_t hd44780_font_a00[256][8] = {
     { 0x00, 0x1f, 0x01, 0x1f, 0x01, 0x02, 0x04, 0x00 },
     { 0x00, 0x00, 0x1f, 0x01, 0x06, 0x04, 0x08, 0x00 },
     { 0x00, 0x00, 0x02, 0x04, 0x0c, 0x14, 0x04, 0x00 },
-    { 0x00, 0x00, 0x04, 0x1f, 0x11, 0x01, 0x0e, 0x00 },
+    { 0x00, 0x00, 0x04, 0x1f, 0x11, 0x01, 0x06, 0x00 },
     { 0x00, 0x00, 0x00, 0x1f, 0x04, 0x04, 0x1f, 0x00 },
     { 0x00, 0x00, 0x02, 0x1f, 0x06, 0x0a, 0x12, 0x00 },
     { 0x00, 0x00, 0x08, 0x1f, 0x09, 0x0a, 0x08, 0x00 },
@@ -453,7 +452,7 @@ static const uint8_t hd44780_font_a02[256][8] = {
     { 0x00, 0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f },
     { 0x00, 0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11 },
     { 0x00, 0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e },
-    { 0x00, 0x0e, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0c },
+    { 0x00, 0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0c },
     { 0x00, 0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11 },
     { 0x00, 0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f },
     { 0x00, 0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11 },
@@ -487,7 +486,7 @@ static const uint8_t hd44780_font_a02[256][8] = {
     { 0x00, 0x04, 0x00, 0x04, 0x0c, 0x04, 0x04, 0x0e },
     { 0x00, 0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0c },
     { 0x00, 0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12 },
-    { 0x00, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x04, 0x1f },
+    { 0x00, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e },
     { 0x00, 0x00, 0x00, 0x1a, 0x15, 0x15, 0x11, 0x11 },
     { 0x00, 0x00, 0x00, 0x16, 0x19, 0x11, 0x11, 0x11 },
     { 0x00, 0x00, 0x00, 0x0e, 0x11, 0x11, 0x11, 0x0e },
@@ -701,10 +700,10 @@ static void
 hd44780_render(hd44780_t *dev)
 {
     for (int y = 0; y < dev->render_h; y++)
-        memset(buffer32->line[y], 0x00, dev->render_w * sizeof(uint32_t));
+        memset(dev->monitor->target_buffer->line[y], 0x00, dev->render_w * sizeof(uint32_t));
 
     for (int y = 0; y < (dev->render_h - (2 * dev->y_offset)); y++) {
-        uint32_t *line = &(buffer32->line[y + dev->y_offset][dev->x_offset]);
+        uint32_t *line = &(dev->monitor->target_buffer->line[y + dev->y_offset][dev->x_offset]);
         for (int x = 0; x < (dev->render_w - (2 * dev->x_offset)); x++)
             line[x] = hd44780_palettes[dev->palette].panel;
     }
@@ -719,7 +718,8 @@ hd44780_render(hd44780_t *dev)
             int            is_cursor = at_cursor && (lcd->config[1] & 0x02);
             int            is_blink  = at_cursor && (lcd->config[1] & 0x01) && (lcd->frames < 30);
             uint8_t        ch        = lcd->ddram[addr];
-            const uint8_t *glyph     = ((ch & 0xf8) == 0x00) ? &lcd->cgram[(ch & 0x07) << 3] : dev->font[ch];
+            /* Codes 0x00-0x07 and 0x08-0x0F both select the 8 CGRAM characters. */
+            const uint8_t *glyph     = ((ch & 0xf0) == 0x00) ? &lcd->cgram[(ch & 0x07) << 3] : dev->font[ch];
             for (int dy = 0; dy < CHAR_H; dy++) {
                 uint8_t bits;
                 if (!(row & 1) && !(lcd->config[2] & 0x20)) /* uninitialized state */
@@ -736,7 +736,7 @@ hd44780_render(hd44780_t *dev)
                     int      py    = dev->y_offset + (MARGIN_DOTS * LCD_SCALE) + (((row * CELL_H) + dy) * LCD_SCALE);
 
                     for (int sy = 0; sy < dev->dot_size; sy++) {
-                        uint32_t *line = &(buffer32->line[py + sy][px]);
+                        uint32_t *line = &(dev->monitor->target_buffer->line[py + sy][px]);
 
                         for (int sx = 0; sx < dev->dot_size; sx++)
                             line[sx] = color;
@@ -754,12 +754,10 @@ hd44780_poll(void *priv)
 
     timer_advance_u64(&dev->timer, (uint64_t) ((TIMER_USEC * 1000000ULL) / 60));
 
-    dev->prev_monitor_index = monitor_index_global;
-    monitor_index_global    = dev->monitor_index;
 
-    if (video_force_resize_get()) {
-        set_screen_size(dev->render_w, dev->render_h);
-        video_force_resize_set(0);
+    if (video_force_resize_get_monitor(dev->monitor)) {
+        set_screen_size_monitor(dev->render_w, dev->render_h, dev->monitor);
+        video_force_resize_set_monitor(0, dev->monitor);
     }
 
     for (int i = 0; i < (sizeof(dev->lcd) / sizeof(dev->lcd[0])); i++) {
@@ -774,20 +772,19 @@ hd44780_poll(void *priv)
         }
     }
 
-    video_wait_for_buffer();
+    video_wait_for_buffer_monitor(dev->monitor);
     if (dev->redraw) {
         hd44780_render(dev);
         dev->redraw = 0;
     }
-    video_blit_memtoscreen(0, 0, dev->render_w, dev->render_h);
+    video_blit_memtoscreen_monitor(0, 0, dev->render_w, dev->render_h, dev->monitor);
 
-    video_res_x = dev->cols;
-    video_res_y = dev->rows;
-    video_bpp   = 0;
+    dev->monitor->mon_res_x = dev->cols;
+    dev->monitor->mon_res_y = dev->rows;
+    dev->monitor->mon_bpp   = 0;
 
     frames++;
 
-    monitor_index_global = dev->prev_monitor_index;
 }
 
 /*
@@ -1052,7 +1049,7 @@ hd44780_recalc_size(hd44780_t *dev)
 {
     int panel_w = ((dev->cols * CELL_W) - CELL_GAP + (2 * MARGIN_DOTS)) * LCD_SCALE;
     int panel_h = ((dev->rows * CELL_H) - CELL_GAP + (2 * MARGIN_DOTS)) * LCD_SCALE;
-    if (dev->monitor_index == 0) {
+    if (dev->monitor == video_primary_monitor) {
         dev->render_w = MAX(panel_w, CANVAS_W);
         dev->render_h = MAX(panel_h, CANVAS_H);
     } else {
@@ -1068,6 +1065,7 @@ static void *
 hd44780_init(const device_t *info)
 {
     hd44780_t *dev = (hd44780_t *) calloc(1, sizeof(hd44780_t));
+    dev->monitor = video_monitor_pending;
 
     dev->type = info->local & 0xff;
 
@@ -1100,9 +1098,9 @@ hd44780_init(const device_t *info)
     }
 
     dev->log = log_open("HD44780");
-    hd44780_log(dev->log, "init(%dx%d, rows=%d, font=%d, wiring=%d)\n", dev->cols, dev->rows, dev->font, dev->font, dev->wiring);
+    hd44780_log(dev->log, "init(%dx%d, font=%s, wiring=%d)\n", dev->cols, dev->rows,
+                (dev->font == hd44780_font_a02) ? "A02" : "A00", dev->wiring);
 
-    dev->monitor_index = monitor_index_global;
 
     dev->cols        = MAX(MIN(dev->cols, HD44780_LINE_LEN), 1);
     dev->rows        = MAX(MIN(dev->rows, (sizeof(dev->lcd) / sizeof(dev->lcd[0])) * 2), 1);
@@ -1126,8 +1124,11 @@ hd44780_init(const device_t *info)
 
     hd44780_recalc_size(dev);
 
-    video_inform(VIDEO_FLAG_TYPE_SPECIAL, &timing_hd44780);
-    set_screen_size(dev->render_w, dev->render_h);
+    video_inform_card(NULL, &timing_hd44780, VIDEO_FLAG_TYPE_SPECIAL, dev->monitor);
+    /* The panel is redrawn on a timer: its rate says nothing about the LCD. */
+    video_monitor_hide_refresh_rate(dev->monitor, 1);
+    video_monitor_set_name(dev->monitor, info->name);
+    set_screen_size_monitor(dev->render_w, dev->render_h, dev->monitor);
 
     timer_add(&dev->timer, hd44780_poll, dev, 1);
 

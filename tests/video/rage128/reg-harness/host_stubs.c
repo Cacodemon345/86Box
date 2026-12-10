@@ -10,7 +10,7 @@
  *
  *          Only 86Box core plumbing lives here, no device behavior. The
  *          device sources are the production files; everything they call
- *          outward lands here, or in src/unix/unix_thread.c for the
+ *          outward lands here, or in src/plat/thread_posix.c for the
  *          thread primitives. The replay harness builds this file too.
  *
  *          The vectors rely on two deliberate stub behaviors:
@@ -68,8 +68,14 @@ int       cpu_pci_speed = 33333333; /* a 66 MHz host bus: PCI at half */
 int       cpu_agp_speed = 66666667; /* and AGP at the bus clock       */
 uint32_t  mem_size = 8192; /* KB; GART tables and rings live in ram[] */
 uint8_t  *ram;
-monitor_t monitors[MONITORS_NUM];
-int       monitor_index_global = 0;
+static monitor_t display_monitor;
+monitor_t *video_monitor_pending = &display_monitor;
+/* The emulator's CPU-thread mark, set on that thread when it starts. No
+   harness thread is the emulator's CPU thread, so it stays 0 on all of
+   them: device code that keys work to it, such as the write-back
+   hand-off answered from the vertical blank callbacks, leaves that work
+   to the harness's own register reads and engine waits. */
+__thread int is_cpu_thread = 0;
 uint32_t *video_15to32;
 uint32_t *video_16to32;
 
@@ -338,9 +344,30 @@ dma_bm_write(uint32_t PhysAddress, const uint8_t *DataWrite, uint32_t TotalSize,
     memcpy(ram + PhysAddress, DataWrite, TotalSize);
 }
 
+/* The emulation thread, the one that registers the card (pci_add_card).
+   The emulator's I/O handler table and memory tables belong to it: the
+   processor reads them with no lock. Every I/O or memory handler change
+   made from another thread is counted in harness_maps_offthread, and
+   every change made from the emulation thread in harness_maps_calls, so
+   a vector can pin the first at zero and see the second move. */
+static pthread_t harness_cpu_thread;
+static int       harness_cpu_thread_set;
+uint64_t         harness_maps_offthread;
+uint64_t         harness_maps_calls;
+
+static void
+harness_map_call(void)
+{
+    if (harness_cpu_thread_set && !pthread_equal(pthread_self(), harness_cpu_thread))
+        harness_maps_offthread++;
+    else
+        harness_maps_calls++;
+}
+
 /* ---- I/O registration: the harness calls the device's handlers directly,
    so only WHICH ports carry a handler is recorded (a per-port count, the
-   real table is a list). Memory-mapping registration stays inert. ---- */
+   real table is a list). Memory-mapping registration stays inert apart
+   from the thread count above. ---- */
 static uint8_t harness_io_map[0x10000];
 
 int
@@ -356,6 +383,7 @@ io_sethandler(uint16_t base, uint16_t size,
               void (*outb)(uint16_t, uint8_t, void *), void (*outw)(uint16_t, uint16_t, void *),
               void (*outl)(uint16_t, uint32_t, void *), void *priv)
 {
+    harness_map_call();
     (void) inb; (void) inw; (void) inl;
     (void) outb; (void) outw; (void) outl; (void) priv;
     for (uint32_t p = base; p < (uint32_t) base + size && p < 0x10000; p++)
@@ -369,6 +397,7 @@ io_removehandler(uint16_t base, uint16_t size,
                  void (*outb)(uint16_t, uint8_t, void *), void (*outw)(uint16_t, uint16_t, void *),
                  void (*outl)(uint16_t, uint32_t, void *), void *priv)
 {
+    harness_map_call();
     (void) inb; (void) inw; (void) inl;
     (void) outb; (void) outw; (void) outl; (void) priv;
     for (uint32_t p = base; p < (uint32_t) base + size && p < 0x10000; p++)
@@ -405,6 +434,7 @@ mem_mapping_set_handler(mem_mapping_t *mapping,
                         void (*write_b)(uint32_t, uint8_t, void *), void (*write_w)(uint32_t, uint16_t, void *),
                         void (*write_l)(uint32_t, uint32_t, void *))
 {
+    harness_map_call();
     if (mapping) {
         mapping->read_b  = read_b;
         mapping->read_w  = read_w;
@@ -425,6 +455,7 @@ mem_mapping_set_p(mem_mapping_t *mapping, void *priv)
 void
 mem_mapping_set_addr(mem_mapping_t *mapping, uint32_t base, uint32_t size)
 {
+    harness_map_call();
     if (mapping) {
         mapping->base    = base;
         mapping->size    = size;
@@ -435,6 +466,7 @@ mem_mapping_set_addr(mem_mapping_t *mapping, uint32_t base, uint32_t size)
 void
 mem_mapping_enable(mem_mapping_t *mapping)
 {
+    harness_map_call();
     if (mapping)
         mapping->enable = 1;
 }
@@ -442,6 +474,7 @@ mem_mapping_enable(mem_mapping_t *mapping)
 void
 mem_mapping_disable(mem_mapping_t *mapping)
 {
+    harness_map_call();
     if (mapping)
         mapping->enable = 0;
 }
@@ -457,8 +490,6 @@ int     harness_irq_level; /* current INTA line state */
    the emulation thread may drive an interrupt line. Here that thread is
    the one that registers the card; every line update made from any
    other thread is counted, so a vector can pin the count at zero. */
-static pthread_t harness_cpu_thread;
-static int       harness_cpu_thread_set;
 uint64_t         harness_irq_offthread;
 
 /* The svga core belongs to the emulation thread as well: its timing
@@ -729,6 +760,11 @@ rom_present(const char *fn)
 int  monitor_edid            = 0;
 char monitor_edid_path[1024] = { 0 };
 
+/* The emulator's "disable pixel and line doubling" setting, off as in a
+   default configuration, so the 320-wide doubled modes keep their
+   doubled renderer. */
+int disable_doubling = 0;
+
 const uint8_t *harness_edid_file     = NULL;
 size_t         harness_edid_file_len = 0;
 int            harness_msgbox_count  = 0;
@@ -759,10 +795,26 @@ ui_msgbox_header(int flags, char *header, char *message)
 }
 
 /* ---- video core ---- */
+uint32_t video_timing_generation = 1;
+
 void
-video_inform_monitor(int type, const video_timings_t *ptr, int monitor_index)
+video_timing_update(video_timing_t *timing)
 {
-    (void) type; (void) ptr; (void) monitor_index;
+    timing->generation = video_timing_generation;
+}
+
+void
+video_inform_card(video_timing_t *timing, const video_timings_t *desc, int type, monitor_t *monitor)
+{
+    /* Records the board's timing table as the core does, so a row can
+       derive the per-access cycle counts from it. The counts stay zero
+       until a row sets them. */
+    if (timing) {
+        timing->desc       = desc;
+        timing->generation = video_timing_generation;
+    }
+    if (monitor)
+        monitor->mon_vid_type = type;
 }
 
 /* ---- SVGA core shell. Allocates what the device owns and wires the
@@ -789,8 +841,7 @@ svga_init(const device_t *info, svga_t *svga, void *priv, int memsize,
 {
     (void) info;
     svga->priv              = priv;
-    svga->monitor_index     = monitor_index_global;
-    svga->monitor           = &monitors[svga->monitor_index];
+    svga->monitor = video_monitor_pending;
     svga->vram              = calloc(memsize + 4096, 1);
     svga->vram_max          = memsize;
     svga->vram_display_mask = svga->vram_mask = memsize - 1;
@@ -852,15 +903,15 @@ svga_recalctimings(svga_t *svga)
 }
 
 void
-video_force_resize_set_monitor(uint8_t res, int monitor_index)
+video_force_resize_set_monitor(uint8_t res, monitor_t *monitor)
 {
-    monitors[monitor_index].mon_force_resize = res;
+    monitor->mon_force_resize = res;
 }
 
 uint8_t
-video_force_resize_get_monitor(int monitor_index)
+video_force_resize_get_monitor(monitor_t *monitor)
 {
-    return monitors[monitor_index].mon_force_resize;
+    return monitor->mon_force_resize;
 }
 
 void

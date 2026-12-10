@@ -135,7 +135,7 @@ ati18800_out(uint16_t addr, uint8_t val, void *priv)
                         svga->fullchange = 3;
                         svga->memaddr_latch   = ((svga->crtc[0xc] << 8) | svga->crtc[0xd]) + ((svga->crtc[8] & 0x60) >> 5);
                     } else {
-                        svga->fullchange = changeframecount;
+                        svga->fullchange = svga->monitor->mon_changeframecount;
                         svga_recalctimings(svga);
                     }
                 }
@@ -200,8 +200,7 @@ ati18800_recalctimings(svga_t *svga)
     const ati18800_t *ati18800 = (ati18800_t *) svga->priv;
     int               clock_sel;
 
-    if (ati18800->regs[0xad] & 0x08)
-        svga->hblankstart    = ((ati18800->regs[0x0d] >> 2) << 8) + svga->crtc[2];
+    svga->hoverride = 1;
 
     clock_sel = 0x00;
 
@@ -228,11 +227,9 @@ ati18800_recalctimings(svga_t *svga)
         svga->hdisp <<= 1;
         svga->htotal <<= 1;
         svga->rowoffset <<= 1;
-        svga->gdcreg[5] &= ~0x40;
     }
 
     if (ati18800->regs[0xb0] & 0x26) {
-        svga->gdcreg[5] |= 0x40;
         svga->lowres = 0;
         if ((ati18800->regs[0xb6] & 0x18) >= 0x10)
             svga->packed_4bpp = 1;
@@ -287,45 +284,22 @@ ati18800_recalctimings(svga_t *svga)
             svga->clock /= 2.0;
 
         if ((svga->gdcreg[6] & 0x01) || (svga->attrregs[0x10] & 0x01)) {
-            switch (svga->gdcreg[5] & 0x60) {
-                case 0x00:
-                    if (svga->seqregs[1] & 8) /*Low res (320)*/
-                        svga->render = svga_render_4bpp_lowres;
-                    else
-                        svga->render = svga_render_4bpp_highres;
-                    break;
-                case 0x20:                    /*4 colours*/
-                    if (svga->seqregs[1] & 8) /*Low res (320)*/
-                        svga->render = svga_render_2bpp_lowres;
-                    else
-                        svga->render = svga_render_2bpp_highres;
-                    break;
-                case 0x40:
-                case 0x60: /*256+ colours*/
-                    switch (svga->bpp) {
-                        default:
-                        case 8:
-                            svga->map8 = svga->pallook;
-                            if (svga->lowres)
-                                svga->render = svga_render_8bpp_lowres;
-                            else {
-                                svga->render = svga_render_8bpp_highres;
-                                if (!svga->packed_4bpp) {
-                                    svga->memaddr_latch <<= 1;
-                                    svga->rowoffset <<= 1;
-                                }
-                            }
-                            break;
+            if ((svga->gdcreg[5] & 0x40) || (svga->attrregs[0x10] & 0x40) || (ati18800->regs[0xb0] & 0x26)) {
+                svga->map8 = svga->pallook;
+                if (svga->lowres)
+                    svga->render = svga_render_8bpp_lowres;
+                else {
+                    svga->render = svga_render_8bpp_highres;
+                    if (!svga->packed_4bpp) {
+                        svga->memaddr_latch <<= 1;
+                        svga->rowoffset <<= 1;
                     }
-                    break;
-
-                default:
-                    break;
-            }
-        }
+                }
+            } else if (!svga->ati_4color)
+                svga->hoverride = 0;
+        } else
+            svga->hoverride = 0;
     }
-
-    svga->hoverride = 1;
 }
 
 static void *
@@ -333,7 +307,7 @@ ati18800_init(const device_t *info)
 {
     ati18800_t *ati18800 = calloc(1, sizeof(ati18800_t));
 
-    video_inform(VIDEO_FLAG_TYPE_SPECIAL, &timing_ati18800);
+    video_inform_card(&ati18800->svga.timing, &timing_ati18800, VIDEO_FLAG_TYPE_SPECIAL, video_monitor_pending);
 
     ati18800->type = info->local;
 
@@ -412,7 +386,7 @@ ati18800_force_redraw(void *priv)
 {
     ati18800_t *ati18800 = (ati18800_t *) priv;
 
-    ati18800->svga.fullchange = changeframecount;
+    ati18800->svga.fullchange = ati18800->svga.monitor->mon_changeframecount;
 }
 
 static const device_config_t ati18800_wonder_config[] = {
@@ -459,7 +433,8 @@ const device_t ati18800_vga88_device = {
     .available     = ati18800_vga88_available,
     .speed_changed = ati18800_speed_changed,
     .force_redraw  = ati18800_force_redraw,
-    .config        = NULL
+    .config        = NULL,
+    .alias         = "ATI VGA88"
 };
 
 const device_t ati18800_device = {

@@ -32,6 +32,8 @@
 #include "x86.h"
 #include "x87_sf.h"
 #include <86box/device.h>
+#include <86box/ini.h>
+#include <86box/config.h>
 #include <86box/machine.h>
 #include <86box/io.h>
 #include "x86_ops.h"
@@ -49,6 +51,7 @@
 
 #ifdef USE_DYNAREC
 #    include "codegen.h"
+#    include "x86seg.h"
 #endif /* USE_DYNAREC */
 #include "x87_timings.h"
 
@@ -230,6 +233,7 @@ int cpu_cyrix_alignment;
 int cpu_cpurst_on_sr;
 int cpu_use_exec = 0;
 int cpu_override_interpreter;
+int cpu_legacy_808x;
 int CPUID;
 
 /* Board-supplied control of a stoppable CPU clock. Consulted only for the
@@ -249,6 +253,14 @@ int is286;
 int is386;
 int is6117;
 int is386ex;
+int retf_checks_eip_limit;
+int retf_stack_test;
+int call_far_stack_test;
+int call_far_checks_eip_limit;
+int int_frame_fault_restores;
+int call_gate_fault_restores;
+int far_load_order;
+int task_busy_undo;
 int is486 = 1;
 int is586 = 0;
 int cpu_isintel;
@@ -268,6 +280,8 @@ int is_cx6x86;
 int is_gxm;
 gxm_t gxm;
 int hasfpu;
+
+int fpu_irq = 13;
 
 int timing_rr;
 int timing_mr;
@@ -298,6 +312,7 @@ int timing_jmp_rm;
 int timing_jmp_pm;
 int timing_jmp_pm_gate;
 int timing_misaligned;
+int timing_misaligned_x87_state;
 
 uint32_t cpu_features;
 uint32_t cpu_fast_off_flags;
@@ -526,8 +541,60 @@ cpu_is_eligible(const cpu_family_t *cpu_family, int cpu, int machine)
     uint8_t          i;
     double           multi;
 
+    /* Native PC-98 choices stay bounded even under full override. The VX's
+       firmware patch explicitly enables selected CPU upgrades. Read the
+       prospective machine's section: Settings may not have saved it yet. */
+    const int allow_override = !(machine_s->bus_flags & MACHINE_PC98);
+    if ((machine_s->init == machine_pc9801vx_init) || (machine_s->init == machine_pc9801da_init)) {
+        const device_t *cfg_device = machine_get_device(machine);
+        const int       upgraded   = cfg_device && config_get_int(cfg_device->name, "skip_timer_checks", 0);
+        if (cpu_s->cpu_type <= CPU_286) {
+            /* The V30 in the 8086-class socket and the 80286 both run at 8 or 10 MHz on this board. */
+            if ((cpu_s->rspeed != 8000000 && cpu_s->rspeed != 10000000) || cpu_s->multi != 1.0)
+                return 0;
+        } else {
+            const int   sx       = cpu_s->cpu_type == CPU_386SX && cpu_family->package == CPU_PKG_386SX && (!strcmp(cpu_family->internal_name, "i386sx") || !strcmp(cpu_family->internal_name, "am386sx"));
+            const int   dx       = cpu_s->cpu_type == CPU_386DX && cpu_family->package == CPU_PKG_386DX && (!strcmp(cpu_family->internal_name, "i386dx") || !strcmp(cpu_family->internal_name, "am386dx"));
+            const char *family   = cpu_family->internal_name;
+            const int   intel_sx = !strcmp(family, "i486sx") && cpu_s->cpu_type == CPU_i486SX;
+            const int   intel_dx = (!strcmp(family, "i486dx") || !strcmp(family, "i486dx2")) && cpu_s->cpu_type == CPU_i486DX;
+            /* Intel DX4 uses the SL-enhanced core in the catalogue. Admit
+               that requested family, but not the other enhanced families. */
+            const int      intel_dx4        = !strcmp(family, "idx4") && cpu_s->cpu_type == CPU_i486DX_SLENH;
+            const int      amd_sx           = !strcmp(family, "am486sx") && cpu_s->cpu_type == CPU_Am486SX;
+            const int      amd_dx           = (!strcmp(family, "am486dx") || !strcmp(family, "am486dx2") || !strcmp(family, "am486dx4")) && cpu_s->cpu_type == CPU_Am486DX;
+            const double   expected_multi   = intel_dx4 || !strcmp(family, "am486dx4") ? 3.0 : !strcmp(family, "i486dx2") || !strcmp(family, "am486dx2") ? 2.0
+                                                                                                                                                         : 1.0;
+            const uint32_t expected_package = !strcmp(family, "am486dx4") ? CPU_PKG_SOCKET3 : CPU_PKG_SOCKET1;
+            const int      cpu486           = (intel_sx || intel_dx || intel_dx4 || amd_sx || amd_dx) && (cpu_family->package & expected_package) && cpu_s->multi == expected_multi && cpu_s->rspeed >= 16000000 && cpu_s->rspeed <= 100000000;
+            if (upgraded && cpu486)
+                return 1;
+            if (!(sx || dx) || cpu_s->rspeed < 16000000 || cpu_s->rspeed > (upgraded ? 40000000 : 33333333) || cpu_s->multi != 1.0)
+                return 0;
+            if (upgraded)
+                return 1;
+        }
+    }
+
+    if (machine_s->init == machine_pc9801bx4_init) {
+        /* NEC's BX4/U2 has DX2-66; Intel DX4-100 is its documented ODP.
+         * Do not expose other Socket 3 CPUs merely because their package fits. */
+        const int dx2 = (!strcmp(cpu_family->internal_name, "i486dx2") || !strcmp(cpu_family->internal_name, "i486dx2_slenh")) && cpu_s->rspeed == 66666666 && cpu_s->multi == 2.0;
+        const int dx4 = !strcmp(cpu_family->internal_name, "idx4") && cpu_s->rspeed == 100000000 && cpu_s->multi == 3.0;
+        if (!(dx2 || dx4))
+            return 0;
+    }
+
+    if (machine_s->init == machine_pc9821xe10_init) {
+        /* The measured PC-9821Xe10's CPU is an Am486DX4 (reset signature
+         * 0432h, no CPUID), which the firmware's 063Dh strap turns into a
+         * DX4 at 100 MHz. */
+        if (strcmp(cpu_family->internal_name, "am486dx4") || (cpu_s->rspeed != 100000000) || (cpu_s->multi != 3.0))
+            return 0;
+    }
+
     /* Full override. */
-    if (cpu_override > 1)
+    if (allow_override && cpu_override > 1)
         return 1;
 
     /* Add implicit CPU package compatibility. */
@@ -542,7 +609,7 @@ cpu_is_eligible(const cpu_family_t *cpu_family, int cpu, int machine)
         return 0;
 
     /* Partial override. */
-    if (cpu_override)
+    if (allow_override && cpu_override)
         return 1;
 
     /* Cyrix 6x86MX on the NuPRO 592. */
@@ -679,6 +746,8 @@ cpu_set(void)
     if (cpu_f == NULL)
         return;
 
+    fpu_irq = machine_has_bus(machine, MACHINE_BUS_CBUS) ? 8 : 13;
+
     cpu_inited = 1;
     cpu_lapic_reset_all();
     /* Register callbacks after CPU-owned reset so LAPIC sees a coherent owner. */
@@ -713,6 +782,364 @@ cpu_set(void)
 
     is6117  = !strcmp(cpu_f->manufacturer, "ALi");
     is386ex = (cpu_f->package == CPU_PKG_386EX);
+
+    /* Far RET tests the return EIP against the new CS limit (#GP(0)) only on
+       the processors whose own manuals state that test. The 1997 Intel
+       Architecture manual vol. 2 p. 3-409, the Pentium Pro manual vol. 2
+       p. 11-337 and the 1999 one p. 3-610 also test the 16-bit form's IP
+       against the CS limit in real and virtual 8086 mode, before CS is
+       popped. */
+    switch (cpu_s->cpu_type) {
+        case CPU_286:
+        case CPU_386DX:
+        case CPU_i486SX:
+        case CPU_Am486SX:
+        case CPU_i486DX:
+        case CPU_Am486DX:
+        case CPU_Am486DXL:
+        case CPU_i486SX_SLENH:
+        case CPU_i486DX_SLENH:
+        case CPU_ENH_Am486DX:
+        case CPU_P24T:
+        case CPU_PENTIUM:
+        case CPU_Cx6x86:
+        case CPU_Cx6x86MX:
+        case CPU_Cx6x86L:
+        case CPU_CxGX1:
+            retf_checks_eip_limit = RETF_EIP_TEST_PMODE;
+            break;
+        case CPU_PENTIUMMMX:
+        case CPU_PENTIUMPRO:
+        case CPU_PENTIUM2:
+        case CPU_PENTIUM2D:
+            retf_checks_eip_limit = RETF_EIP_TEST_ALL_MODES;
+            break;
+        case CPU_386SX:
+            retf_checks_eip_limit = is6117 ? RETF_EIP_TEST_NONE : RETF_EIP_TEST_PMODE;
+            break;
+        case CPU_486SLC:
+        case CPU_486DLC:
+            /* Not the clock-doubled Cx486SRx2 / DRx2 (DIR0 06h / 07h). */
+            retf_checks_eip_limit = (cpu_s->cyrix_id <= 0x0001) ? RETF_EIP_TEST_PMODE : RETF_EIP_TEST_NONE;
+            break;
+        default:
+            retf_checks_eip_limit = RETF_EIP_TEST_NONE;
+            break;
+    }
+
+    /* Protected mode far RET tests the stack items it pops against the SS
+       limits (#SS(0)) only on the processors whose own manuals give the
+       place of that test among the other checks. */
+    switch (cpu_s->cpu_type) {
+        case CPU_386SX:
+        case CPU_386DX:
+            /* Not the Am386 or the M6117. */
+            retf_stack_test = !strcmp(cpu_f->manufacturer, "Intel") ? RETF_STACK_TEST_FRAME_FIRST : RETF_STACK_TEST_NONE;
+            break;
+        case CPU_286:
+        case CPU_i486SX:
+        case CPU_Am486SX:
+        case CPU_i486DX:
+        case CPU_Am486DX:
+        case CPU_Am486DXL:
+        case CPU_i486SX_SLENH:
+        case CPU_i486DX_SLENH:
+        case CPU_ENH_Am486DX:
+        case CPU_P24T:
+        case CPU_PENTIUM:
+            retf_stack_test = RETF_STACK_TEST_FRAME_FIRST;
+            break;
+        case CPU_PENTIUMMMX:
+        case CPU_PENTIUMPRO:
+        case CPU_PENTIUM2:
+        case CPU_PENTIUM2D:
+            retf_stack_test = RETF_STACK_TEST_CS_FIRST;
+            break;
+        default:
+            retf_stack_test = RETF_STACK_TEST_NONE;
+            break;
+    }
+
+    /* Far CALL to a code segment tests the room for the whole return
+       address (#SS(0)) before anything is written, only on the processors
+       whose own manuals list that test: 80286 PRM p. B-24, 386DX PRM
+       p. 17-42, i486 PRM p. 26-46, Am486 Software User's Manual p. 2-21 and
+       Pentium manual (1995) p. 25-52 in protected mode; the 1997 Intel
+       Architecture manual vol. 2 p. 3-42 and the 1999 one p. 3-57 in real
+       and virtual 8086 mode as well. */
+    switch (cpu_s->cpu_type) {
+        case CPU_386SX:
+        case CPU_386DX:
+            /* Not the Am386 or the M6117. */
+            call_far_stack_test = !strcmp(cpu_f->manufacturer, "Intel") ? CALL_FAR_TEST_PMODE : CALL_FAR_TEST_NONE;
+            break;
+        case CPU_286:
+        case CPU_i486SX:
+        case CPU_Am486SX:
+        case CPU_i486DX:
+        case CPU_Am486DX:
+        case CPU_Am486DXL:
+        case CPU_i486SX_SLENH:
+        case CPU_i486DX_SLENH:
+        case CPU_ENH_Am486DX:
+        case CPU_P24T:
+        case CPU_PENTIUM:
+            call_far_stack_test = CALL_FAR_TEST_PMODE;
+            break;
+        case CPU_PENTIUMMMX:
+        case CPU_PENTIUMPRO:
+        case CPU_PENTIUM2:
+        case CPU_PENTIUM2D:
+            call_far_stack_test = CALL_FAR_TEST_ALL_MODES;
+            break;
+        default:
+            call_far_stack_test = CALL_FAR_TEST_NONE;
+            break;
+    }
+
+    /* Far CALL to a code segment tests the target offset against the limit
+       of the new code segment (#GP(0)) before CS is loaded, only on the
+       processors whose own manuals state that fault: the pages above, and
+       note r of the instruction summary in the Am386 data book (1992), the
+       Cx486SLC and Cx486DLC data sheets, the 6x86 data book p. 6-28, the
+       6x86MX and M II data books and the MediaGX MMX data book. */
+    switch (cpu_s->cpu_type) {
+        case CPU_286:
+        case CPU_386DX:
+        case CPU_i486SX:
+        case CPU_Am486SX:
+        case CPU_i486DX:
+        case CPU_Am486DX:
+        case CPU_Am486DXL:
+        case CPU_i486SX_SLENH:
+        case CPU_i486DX_SLENH:
+        case CPU_ENH_Am486DX:
+        case CPU_P24T:
+        case CPU_PENTIUM:
+        case CPU_Cx6x86:
+        case CPU_Cx6x86MX:
+        case CPU_Cx6x86L:
+        case CPU_CxGX1:
+            call_far_checks_eip_limit = CALL_FAR_TEST_PMODE;
+            break;
+        case CPU_386SX:
+            call_far_checks_eip_limit = is6117 ? CALL_FAR_TEST_NONE : CALL_FAR_TEST_PMODE;
+            break;
+        case CPU_486SLC:
+        case CPU_486DLC:
+            /* Not the clock-doubled Cx486SRx2 / DRx2 (DIR0 06h / 07h). */
+            call_far_checks_eip_limit = (cpu_s->cyrix_id <= 0x0001) ? CALL_FAR_TEST_PMODE : CALL_FAR_TEST_NONE;
+            break;
+        case CPU_PENTIUMMMX:
+        case CPU_PENTIUMPRO:
+        case CPU_PENTIUM2:
+        case CPU_PENTIUM2D:
+            call_far_checks_eip_limit = CALL_FAR_TEST_ALL_MODES;
+            break;
+        default:
+            call_far_checks_eip_limit = CALL_FAR_TEST_NONE;
+            break;
+    }
+
+    /* A faulting push of an inner-level interrupt frame puts the stack of
+       the interrupted program back, and a virtual 8086 mode program keeps
+       DS, ES, FS and GS, only on the processors whose own manuals state
+       that a fault leaves the state from before the faulting instruction:
+       386DX PRM p. 9-2, 386SX PRM chapter 9 (the 386EX manual refers to
+       it), i486 PRM p. 9-2, Pentium manual (1995) vol. 3 p. 14-2 (the
+       P24T manual refers to it), the 1997 Intel Architecture manual vol. 3
+       section 5.3 and the 1999 one p. 5-4, Am386 data book (1992) p. 33,
+       Am486 Software User's Manual p. A-4, AMD-K5 Technical Reference
+       Manual p. 5-12, Cx486SLC and Cx486DLC data sheets p. 2-39, and the
+       instruction restart text of the 6x86, 6x86MX, M II and MediaGX MMX
+       data books. */
+    switch (cpu_s->cpu_type) {
+        case CPU_386DX:
+        case CPU_i486SX:
+        case CPU_Am486SX:
+        case CPU_i486DX:
+        case CPU_Am486DX:
+        case CPU_Am486DXL:
+        case CPU_i486SX_SLENH:
+        case CPU_i486DX_SLENH:
+        case CPU_ENH_Am486DX:
+        case CPU_P24T:
+        case CPU_PENTIUM:
+        case CPU_PENTIUMMMX:
+        case CPU_Cx6x86:
+        case CPU_Cx6x86MX:
+        case CPU_Cx6x86L:
+        case CPU_CxGX1:
+        case CPU_K5:
+        case CPU_5K86:
+        case CPU_PENTIUMPRO:
+        case CPU_PENTIUM2:
+        case CPU_PENTIUM2D:
+            int_frame_fault_restores = 1;
+            break;
+        case CPU_386SX:
+            /* Not the M6117. */
+            int_frame_fault_restores = !is6117;
+            break;
+        case CPU_486SLC:
+        case CPU_486DLC:
+            /* Not the clock-doubled Cx486SRx2 / DRx2 (DIR0 06h / 07h). */
+            int_frame_fault_restores = (cpu_s->cyrix_id <= 0x0001);
+            break;
+        default:
+            int_frame_fault_restores = 0;
+            break;
+    }
+
+    /* A fault in a CALL through a call gate to a more privileged level, after
+       the new CS, stack and CPL are loaded (the parameter copy or a push),
+       puts back the caller's CS, stack and CPL, only on the Intel processors
+       whose own manuals give both the order and that a fault leaves the
+       state from before the instruction: the 80286 PRM (pp. 9-9, 9-10, B-24,
+       7-20), the 386DX PRM (pp. 9-2, 17-43), the i486 PRM (pp. 9-2, 26-47),
+       the Pentium manual (1995) vol. 3 (pp. 14-2, 25-53), the Pentium Pro
+       manual vol. 3 p. 5-4 and the 1999 Intel Architecture manual vol. 2
+       (pp. 3-59, 3-60). Every other processor puts back the selectors
+       alone. */
+    switch (cpu_s->cpu_type) {
+        case CPU_286:
+        case CPU_386SX:
+        case CPU_386DX:
+        case CPU_i486SX:
+        case CPU_i486DX:
+        case CPU_i486SX_SLENH:
+        case CPU_i486DX_SLENH:
+        case CPU_P24T:
+        case CPU_PENTIUM:
+        case CPU_PENTIUMMMX:
+        case CPU_PENTIUMPRO:
+        case CPU_PENTIUM2:
+        case CPU_PENTIUM2D:
+            /* Not the Am386, the M6117 or another maker's 286. */
+            call_gate_fault_restores = !strcmp(cpu_f->manufacturer, "Intel");
+            break;
+        default:
+            call_gate_fault_restores = 0;
+            break;
+    }
+
+    /* Where a far transfer loads the new CS and SS descriptors (and so sets
+       their Accessed bits) among its other steps, only on the processors
+       whose own manuals give the order. The 80286 PRM (pp. B-24, B-49, B-52,
+       B-95), the 386DX PRM (pp. 17-42, 17-74, 17-80, 17-148), the i486 PRM
+       (pp. 26-46, 26-167, 26-175, 26-248), the Am486 Software User's Manual
+       (CALL, INT, IRET, RET) and the Pentium manual (1995, pp. 25-52,
+       25-174, 25-187, 25-272): CS, then SS, both before the pushes of a
+       call gate or an interrupt to an inner level and on RET and IRET to an
+       outer level; a call gate to the same level pushes the return address
+       first. The 1997 Intel Architecture manual vol. 2 (pp. 3-43, 3-223,
+       3-409) and the 1999 one (pp. 3-57, 3-59, 3-60, 3-311, 3-611): SS,
+       then CS, both before the pushes to an inner level; CS, then SS on RET
+       to an outer level; a far CALL to a code segment pushes the return
+       address first. */
+    switch (cpu_s->cpu_type) {
+        case CPU_386SX:
+        case CPU_386DX:
+            /* Not the Am386 or the M6117. */
+            far_load_order = !strcmp(cpu_f->manufacturer, "Intel") ? FAR_LOAD_ORDER_PRM : FAR_LOAD_ORDER_NONE;
+            break;
+        case CPU_286:
+        case CPU_i486SX:
+        case CPU_Am486SX:
+        case CPU_i486DX:
+        case CPU_Am486DX:
+        case CPU_Am486DXL:
+        case CPU_i486SX_SLENH:
+        case CPU_i486DX_SLENH:
+        case CPU_ENH_Am486DX:
+        case CPU_P24T:
+        case CPU_PENTIUM:
+            far_load_order = FAR_LOAD_ORDER_PRM;
+            break;
+        case CPU_PENTIUMMMX:
+        case CPU_PENTIUMPRO:
+        case CPU_PENTIUM2:
+        case CPU_PENTIUM2D:
+            far_load_order = FAR_LOAD_ORDER_IA;
+            break;
+        default:
+            far_load_order = FAR_LOAD_ORDER_NONE;
+            break;
+    }
+#ifdef USE_DYNAREC
+    /* Their entries hold loads made under the previous CPU class and bus */
+    seg_load_cache_flush();
+    cs_load_cache_flush();
+#endif
+
+    /* Whether a task switch that faults after marking the new TSS busy
+       (clearing the old task's Busy bit for a JMP, writing the new TSS's
+       link field for a CALL or an interrupt) marks the new TSS available
+       again. The Pentium Pro manual (1996, vol. 3, 6.3, p. 6-11), the 1997
+       Intel Architecture manual (vol. 3, 6.3, pp. 6-11 and 6-12) and the
+       1999 one (vol. 3, 6.3, pp. 6-11 and 6-12) set the new task's Busy flag
+       only after the point from which the switch completes, and an error
+       before it leaves the processor as it was before the instruction. */
+    switch (cpu_s->cpu_type) {
+        case CPU_PENTIUMMMX:
+        case CPU_PENTIUMPRO:
+        case CPU_PENTIUM2:
+        case CPU_PENTIUM2D:
+            task_busy_undo = 1;
+            break;
+        default:
+            task_busy_undo = 0;
+            break;
+    }
+
+    /* Which kinds of cpl_override write skip the CR0.WP test. The i486 PRM
+       (6.8.3, p. 6-24), the Pentium manual (1995, vol. 3, 12.8.3, p. 12-26)
+       and the Am486 Software User's Manual (A.2.3.8.3, p. A-42) check the
+       descriptor tables, the TSS and the inner stack as accesses at
+       privilege level 0, which WP=1 keeps out of read-only pages; the P24T
+       and Am5x86 sheets defer to those books. The Pentium Pro manual (1996,
+       vol. 3, 4.11.5, p. 4-28) and the 1999 Intel Architecture manual (vol.
+       3, 4.11.5, p. 4-32) list the descriptor tables and the inner stack
+       but not the TSS; the Cx486SLC and Cx486DLC data sheets, the 6x86,
+       6x86MX and M II data books (p. 2-14) and the MediaGX MMX data book
+       (1998, p. 49) have WP=1 fault a write to a read-only page from any
+       privilege level, with nothing on a task switch. On those a task
+       switch's writes, its Busy bits included, keep the exemption. Every
+       other processor keeps every kind exempt. */
+    switch (cpu_s->cpu_type) {
+        case CPU_i486SX:
+        case CPU_Am486SX:
+        case CPU_i486DX:
+        case CPU_Am486DX:
+        case CPU_Am486DXL:
+        case CPU_i486SX_SLENH:
+        case CPU_i486DX_SLENH:
+        case CPU_ENH_Am486DX:
+        case CPU_P24T:
+        case CPU_PENTIUM:
+            cpl_override_wp_exempt = 0;
+            break;
+        case CPU_486SLC:
+        case CPU_486DLC:
+            /* Not the clock-doubled Cx486SRx2 / DRx2 (DIR0 06h / 07h). */
+            cpl_override_wp_exempt = CPL_OVERRIDE_TSS_WRITE | CPL_OVERRIDE_TSS_BUSY;
+            if (cpu_s->cyrix_id > 0x0001)
+                cpl_override_wp_exempt |= CPL_OVERRIDE_ON;
+            break;
+        case CPU_PENTIUMMMX:
+        case CPU_Cx6x86:
+        case CPU_Cx6x86MX:
+        case CPU_Cx6x86L:
+        case CPU_CxGX1:
+        case CPU_PENTIUMPRO:
+        case CPU_PENTIUM2:
+        case CPU_PENTIUM2D:
+            cpl_override_wp_exempt = CPL_OVERRIDE_TSS_WRITE | CPL_OVERRIDE_TSS_BUSY;
+            break;
+        default:
+            cpl_override_wp_exempt = CPL_OVERRIDE_ON | CPL_OVERRIDE_TSS_WRITE | CPL_OVERRIDE_TSS_BUSY;
+            break;
+    }
 
     cpu_isintel = !strcmp(cpu_f->manufacturer, "Intel");
     cpu_iscyrix = !strcmp(cpu_f->manufacturer, "Cyrix") || !strcmp(cpu_f->manufacturer, "ST");
@@ -1823,7 +2250,6 @@ cpu_set(void)
                 CPUID = 0; /* Disabled on powerup by default */
             break;
 
-#ifdef USE_AMD_K5
         case CPU_K5:
         case CPU_5K86:
             /* No MMX on any K5 (AMD Processor Recognition, table 30): the
@@ -1841,6 +2267,13 @@ cpu_set(void)
             timing_rml = 2; /* register dest - memory src long */
             timing_mrl = 3; /* memory dest   - register src long */
             timing_mml = 3;
+            /* SDG p.42: "correctly predicted branches have no cost", and TRM
+               2.2.3 has the branch unit execute them "with zero delay", so a
+               taken branch adds nothing over the not-taken cost. The 1 is SDG
+               table 2-1's brn 1/1, which every Jcc form carries. The
+               three-clock misprediction penalty both documents state is not
+               here: the prediction it is conditional on is a fetch structure
+               this layer does not model. */
             timing_bt  = 0; /* branch taken */
             timing_bnt = 1; /* branch not taken */
 
@@ -1864,18 +2297,27 @@ cpu_set(void)
             timing_jmp_pm             = 3;
             timing_jmp_pm_gate        = 18;
 
-            timing_misaligned = 3;
+            /* K5 Technical Reference 18524C p.1-2: "Single-cycle
+               misalignment penalty". A PR133 measures it so: one clock
+               per misaligned access, the same for one crossing a cache
+               line */
+            timing_misaligned = 1;
 
             cpu_features = CPU_FEATURE_RDTSC | CPU_FEATURE_MSR | CPU_FEATURE_CR4 | CPU_FEATURE_VME;
             /* The K5 Technical Reference, table 3-1 */
             cpu_CR4_mask = CR4_VME | CR4_PVI | CR4_TSD | CR4_DE | CR4_PSE | CR4_MCE | CR4_PGE;
 
 #ifdef USE_DYNAREC
+            /* The two generations are not one part. The InstLatx64 dumps split
+               36 latency and 41 throughput figures cleanly along the CPUID
+               model line, FMUL by a factor of two, and chapter 2's tables are
+               the model 0 side of that split. Model 3 has no measured timings
+               anywhere and is assumed to follow models 1 and 2. */
+            k5_model_1_2 = (cpu_s->cpu_type == CPU_5K86);
             codegen_timing_set(&codegen_timing_k5);
 #endif /* USE_DYNAREC */
             break;
 
-#endif /* USE_AMD_K5 */
         case CPU_K6:
         case CPU_K6_2:
         case CPU_K6_2C:
@@ -2098,6 +2540,11 @@ cpu_set(void)
             fatal("cpu_set : unknown CPU type %" PRIu64 "\n", cpu_s->cpu_type);
     }
 
+    /* The charge inside the x87 whole-state helpers, see x87_state_xfer_begin() */
+    timing_misaligned_x87_state = timing_misaligned;
+    if ((cpu_s->cpu_type == CPU_K5) || (cpu_s->cpu_type == CPU_5K86))
+        timing_misaligned_x87_state = 0;
+
     switch (fpu_type) {
         case FPU_NONE:
             break;
@@ -2139,8 +2586,10 @@ cpu_set(void)
                 cpu_exec = exec386_2386;
     } else if (cpu_s->cpu_type >= CPU_286)
         cpu_exec = exec386_2386;
-    else if (is_nec)
+    else if (is_nec && cpu_legacy_808x)
         cpu_exec = execvx0;
+    else if (!is186 || is_nec)
+        cpu_exec = cpu_legacy_808x ? execx86 : execxtce;
     else
         cpu_exec = execx86;
     mmx_init();
@@ -2462,7 +2911,6 @@ cpu_CPUID(void)
                 EAX = EBX = ECX = EDX = 0;
             break;
 
-#ifdef USE_AMD_K5
         case CPU_K5:
             if (!EAX) {
                 EAX = 0x00000001;
@@ -2520,7 +2968,6 @@ cpu_CPUID(void)
                     break;
             }
             break;
-#endif /* USE_AMD_K5 */
 
         case CPU_K6:
             switch (EAX) {
@@ -3040,10 +3487,8 @@ cpu_ven_reset(void)
             msr.amd_psor = ((cpu_s->cpu_type >= CPU_K6_3) ? 0x000ULL : 0x100ULL) | ((CPUID & 0xf) << 4) | amd_k6_bf();
             fallthrough;
         case CPU_K6_2:
-#ifdef USE_AMD_K5
         case CPU_K5:
         case CPU_5K86:
-#endif /* USE_AMD_K5 */
         case CPU_K6:
             msr.amd_efer = (cpu_s->cpu_type >= CPU_K6_2C) ? 2ULL : 0ULL;
             break;
@@ -3318,10 +3763,8 @@ cpu_RDMSR(void)
             }
             break;
 
-#ifdef USE_AMD_K5
         case CPU_K5:
         case CPU_5K86:
-#endif /* USE_AMD_K5 */
         case CPU_K6:
         case CPU_K6_2:
         case CPU_K6_2C:
@@ -4237,10 +4680,8 @@ cpu_WRMSR(void)
             }
             break;
 
-#ifdef USE_AMD_K5
         case CPU_K5:
         case CPU_5K86:
-#endif /* USE_AMD_K5 */
         case CPU_K6:
         case CPU_K6_2:
         case CPU_K6_2C:
@@ -5036,7 +5477,7 @@ cpu_write(uint16_t addr, uint8_t val, UNUSED(void *priv))
     if (addr == 0xf0) {
         /* Writes to F0 clear FPU error and deassert the interrupt. */
         if (is286) {
-            picintc(1 << 13);
+            picintc(1 << fpu_irq);
             /* The board's IGNNE# latch: set only while FERR# is up, which
                clears it as it goes down (x87_ferr_clear) */
             if (fpu_ferr)

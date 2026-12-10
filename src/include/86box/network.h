@@ -7,8 +7,10 @@
  *          Definitions for the network module.
  *
  * Authors: Fred N. van Kempen, <decwiz@yahoo.com>
+ *          Marcos Alves
  *
  *          Copyright 2017-2019 Fred N. van Kempen.
+ *          Copyright 2026 Marcos Alves.
  *
  *          Redistribution and  use  in source  and binary forms, with
  *          or  without modification, are permitted  provided that the
@@ -63,7 +65,18 @@
 #define NET_QUEUE_MASK     (NET_QUEUE_CAPACITY - 1)
 #define NET_QUEUE_COUNT    4
 #define NET_CARD_MAX       4
+/* After the four adapters of the Network settings, a link for each PC Card
+   socket (pcmcia.c), so a PC network card has its own. */
+#define NET_CONF_MAX       (NET_CARD_MAX + 2)
 #define NET_HOST_INTF_MAX  64
+
+/* SLiRP port forwarding rules are stored in their own configuration file
+   sections, one per (0-based) adapter slot, as "<i>_protocol" ("tcp" or
+   "udp"), "<i>_external" and "<i>_internal" (host and guest ports). The
+   rule list ends at the first index whose external and internal ports
+   are both unset. */
+#define NET_SLIRP_FWD_MAX     64
+#define NET_SLIRP_FWD_SECTION "SLiRP Port Forwarding #%d"
 
 #define NET_PERIOD_10M     0.8
 #define NET_PERIOD_100M    0.08
@@ -102,10 +115,11 @@ typedef struct netcard_conf_t {
     char     secret[256];
     uint8_t  promisc_mode;
     char     slirp_net[16];
+    uint8_t  slirp_8023_rx;
     char     nrs_hostname[128];
 } netcard_conf_t;
 
-extern netcard_conf_t net_cards_conf[NET_CARD_MAX];
+extern netcard_conf_t net_cards_conf[NET_CONF_MAX];
 extern uint16_t       net_card_current;
 extern int            slirp_card_num;
 
@@ -235,10 +249,15 @@ extern int network_rx_on_tx_put_pkt(netcard_t *card, netpkt_t *pkt);
 extern const device_t threec501_device;
 extern const device_t threec503_device;
 extern const device_t threec509b_device;
+extern const device_t threec509b_onboard_device;
 extern const device_t threec529_mc_device;
 extern const device_t threec529_tp_device;
 extern const device_t threec592_device;
 extern const device_t threec597_device;
+extern const device_t threec905_device;
+extern const device_t threec905_onboard_device;
+extern const device_t threec905b_device;
+extern const device_t threec905b_onboard_device;
 
 /* Novell NE2000 and compatibles */
 extern const device_t ne1000_device;
@@ -250,6 +269,7 @@ extern const device_t ethernext_mc_device;
 extern const device_t rtl8019as_pnp_device;
 extern const device_t de220p_device;
 extern const device_t rtl8029as_device;
+extern const device_t lgy98_device;
 
 /* AMD LANCE */
 extern const device_t ne2100_novell_device;
@@ -308,6 +328,7 @@ extern const device_t wd8013epa_device;
 extern const device_t ibm_ethernet_efd4_device;
 extern const device_t ibm_ethernet_efd5_device;
 extern const device_t ibm_ethernet_efe5_device;
+extern const device_t ibm_lana_device;
 
 /* National Semiconductor */
 extern const device_t dp83815_device;

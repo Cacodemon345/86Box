@@ -32,21 +32,26 @@ public slots:
 
 private slots:
     void on_comboBoxType_currentIndexChanged(int index);
+    void on_comboBoxSpeed_currentIndexChanged(int index);
     void on_lineEditSectors_textEdited(const QString &arg1);
     void on_lineEditHeads_textEdited(const QString &arg1);
     void on_lineEditCylinders_textEdited(const QString &arg1);
     void on_lineEditSize_textEdited(const QString &arg1);
     void on_comboBoxBus_currentIndexChanged(int index);
+    void on_comboBoxChannel_currentIndexChanged(int index);
     void on_comboBoxFormat_currentIndexChanged(int index);
     void onCreateNewFile();
     void onExistingFileSelected(const QString &fileName, bool precheck);
 
 private:
     Ui::HarddiskDialog *ui;
+    bool                existingImageDialog;
+    bool                restoreDefaultFormatAfterSasi = false;
+    uint32_t            existingSectorSize_ = 512;
 
-    uint32_t cylinders_;
-    uint32_t heads_;
-    uint32_t sectors_;
+    uint32_t cylinders_ = 0;
+    uint32_t heads_     = 0;
+    uint32_t sectors_   = 0;
 
     uint32_t max_sectors   = 0;
     uint32_t max_heads     = 0;
@@ -62,16 +67,12 @@ private:
     bool checkAndAdjustCylinders();
     bool checkAndAdjustHeads();
     bool checkAndAdjustSectors();
+    uint32_t sectorSize() const;
     void recalcSize();
     void recalcSelection();
+    void refreshSpeeds();
 
     SettingsCompleter *scSpeed;
 };
-
-typedef struct _86BoxGeom {
-    uint32_t cyl;
-    uint32_t heads;
-    uint32_t spt;
-} _86BoxGeom;
 
 #endif // QT_HARDDISKDIALOG_HPP

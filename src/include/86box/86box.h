@@ -33,7 +33,7 @@
 #endif
 
 /* Configuration values. */
-#define GFXCARD_MAX  2
+#define GFXCARD_MAX  4
 #define SERIAL_MAX   8
 #define PARALLEL_MAX 4
 #define SCREEN_RES_X 640
@@ -147,8 +147,12 @@ extern "C" {
 #endif
 
 /* Global variables. */
-extern int dump_on_exit;        /* (O) dump regs on exit*/
-extern int start_in_fullscreen; /* (O) start in fullscreen */
+struct monitor_t;
+
+extern int dump_on_exit;          /* (O) dump regs on exit */
+extern int start_in_fullscreen;   /* (O) start in fullscreen */
+extern int start_fast_forward;    /* (O) start in fast forward mode */
+extern int start_paused;          /* (O) start paused */
 #ifdef _WIN32
 extern int force_debug; /* (O) force debug output */
 #endif
@@ -167,14 +171,15 @@ extern uint8_t  instru_enabled;
 extern uint64_t instru_run_ms;
 #endif
 
-#define window_x monitor_settings[0].mon_window_x
-#define window_y monitor_settings[0].mon_window_y
-#define window_w monitor_settings[0].mon_window_w
-#define window_h monitor_settings[0].mon_window_h
+#define window_x monitor_primary_settings.mon_window_x
+#define window_y monitor_primary_settings.mon_window_y
+#define window_w monitor_primary_settings.mon_window_w
+#define window_h monitor_primary_settings.mon_window_h
 extern int      inhibit_multimedia_keys;    /* (G) Inhibit multimedia keys on Windows. */
 extern int      window_remember;
 extern int      vid_resize;                 /* (C) allow resizing */
 extern int      invert_display;             /* (C) invert the display */
+extern int      disable_doubling;           /* (C) disable pixel and line doubling */
 extern int      suppress_overscan;          /* (C) suppress overscans */
 extern int      lang_id;                    /* (G) language id */
 extern int      scale;                      /* (C) screen scale factor */
@@ -208,7 +213,6 @@ extern int      mcamem_type[];              /* (C) enable MCA mem cards */
 extern int      isamem_type[];              /* (C) enable ISA mem cards */
 extern int      isarom_type[];              /* (C) enable ISA ROM cards */
 extern int      isartc_type;                /* (C) enable ISA RTC card */
-extern int      sound_is_float;             /* (C) sound uses FP values */
 extern char     sound_input_dev_name[512];  /* (C) name of sound input device */
 extern int      sound_input_enabled;        /* (C) enable sound input */
 extern int      sound_sample_rate;          /* (C) sound output sample rate */
@@ -218,6 +222,7 @@ extern int      powervr_enabled;            /* (C) video option */
 extern int      ibm8514_standalone_enabled; /* (C) video option */
 extern int      xga_standalone_enabled;     /* (C) video option */
 extern int      da2_standalone_enabled;     /* (C) video option */
+extern int      pc98_wab_enabled;           /* (C) video option */
 extern uint32_t mem_size;                   /* (C) memory size (Installed on system board) */
 extern uint32_t isa_mem_size;               /* (C) memory size (ISA Memory Cards) */
 extern int      cpu;                        /* (C) cpu type */
@@ -233,7 +238,6 @@ extern int      confirm_reset;              /* (G) enable reset confirmation */
 extern int      confirm_exit;               /* (G) enable exit confirmation */
 extern int      confirm_save;               /* (G) enable save confirmation */
 extern int      chd_precache_level;         /* (G) CHD precache level */
-extern int      fast_forward_new_machines;  /* (G) New machines start in fast forward */
 extern int      force_10ms;                 /* (C) force 10ms CPU frame interval */
 extern int      jumpered_internal_ecp_dma;  /* (C) Jumpered internal EPC DMA */
 extern int      other_ide_present;          /* IDE controllers from non-IDE cards are present */
@@ -249,7 +253,7 @@ extern int    do_auto_pause;                /* (G) Auto-pause the emulator on fo
 extern int    do_auto_dialog_pause;         /* (G) Auto-pause the emulator on dialog boxes */
 extern int    auto_paused;
 extern int    force_constant_mouse;         /* (C) Force constant updating of the mouse */
-extern int    fast_forward_on_start;        /* (C) Start the machine in fast forward */
+extern int    pause_on_sleep;               /* (C) Pause the emulator while the guest is in an ACPI sleeping state */
 extern double mouse_sensitivity;            /* (G) Mouse sensitivity scale */
 #ifdef _Atomic
 extern _Atomic double mouse_x_error;        /* Mouse error accumulator - Y */
@@ -282,7 +286,8 @@ extern int global_cfg_overridden;  /* global config file was overriden on comman
 extern int  monitor_edid;                   /* (C) Which EDID to use. 0=default, 1=custom. */
 extern char monitor_edid_path[1024];        /* (C) Path to custom EDID */
 
-extern int color_scheme;                    /* (C) Color scheme of UI (Windows-only) */
+extern int  color_scheme;                   /* (C) Color scheme of UI */
+extern char ui_style[64];                   /* (C) Qt style of UI, empty for the default */
 extern int fdd_sounds_enabled;              /* (C) Enable floppy drive sounds */
 
 extern int config_changed; /* config has changed */
@@ -302,10 +307,15 @@ extern void (*pclog_hook)(const char *line);
 extern void always_log(const char *fmt, ...) __attribute__ ((format (printf, 1, 2)));
 extern void fatal(const char *fmt, ...) __attribute__ ((noreturn, format (printf, 1, 2)));
 extern void warning(const char *fmt, ...) __attribute__ ((format (printf, 1, 2)));
-extern void set_screen_size(int x, int y);
-extern void set_screen_size_monitor(int x, int y, int monitor_index);
+
+/* Keep the callable logging ABI, but omit diagnostic argument evaluation in
+   release callers. The logger implementation still supplies the no-op symbols. */
+#if defined(RELEASE_BUILD) && !defined(PCLOG_IMPLEMENTATION) && !defined(pclog) && !defined(pclog_ex)
+#    define pclog(...)    ((void) 0)
+#    define pclog_ex(...) ((void) 0)
+#endif
+extern void set_screen_size_monitor(int x, int y, struct monitor_t *monitor);
 extern void reset_screen_size(void);
-extern void reset_screen_size_monitor(int monitor_index);
 extern void set_screen_size_natural(void);
 extern int  pc_init_roms(void);
 extern int  pc_init_modules(void);

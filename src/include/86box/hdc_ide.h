@@ -79,12 +79,20 @@ typedef struct ide_tf_s {
         uint8_t drvsel;
         struct {
             uint8_t head :4;
-            uint8_t pad  :2; 
-            uint8_t lba  :1; 
+            uint8_t pad  :2;
+            uint8_t lba  :1;
             uint8_t pad0 :1;
         };
     };
     uint32_t pos;
+    /* ATA-6 48-bit "high order bytes": the previous contents of the
+       Features, Sector Count, LBA Low, LBA Mid and LBA High registers,
+       shifted in on every write and read back with Device Control HOB set. */
+    uint8_t  hob_features;
+    uint8_t  hob_secount;
+    uint8_t  hob_sector;
+    uint8_t  hob_lcyl;
+    uint8_t  hob_hcyl;
 } ide_tf_t;
 
 #ifdef _TIMER_H_
@@ -108,6 +116,9 @@ typedef struct ide_s {
     int      do_initial_read;
     uint8_t  is_jride;
     uint8_t  removable;  /* ATA removable drive (hdd_num is an rdisk slot) */
+    uint8_t  lba48;      /* Current command is a 48-bit (EXT) command */
+    uint8_t  lba48_oor;  /* Its 48-bit LBA does not fit the image */
+    struct ide_cf_t *cf; /* private CompactFlash channel and image, if attached */
     uint32_t drive;
     uint32_t cfg_spt;
     uint32_t cfg_hpc;
@@ -205,6 +216,9 @@ extern int    ide_ata_removable_attach(int ch, int hdd_num);
 
 extern void *ide_xtide_init(void);
 extern void  ide_xtide_close(void);
+extern void *ide_pc98_init(int board);
+extern void  ide_pc98_reset(int board);
+extern void  ide_pc98_close(int board);
 extern void *ide_lpt_init(int port);
 extern void  ide_lpt_close(int port);
 extern int   ide_lpt_intrq(int port);
@@ -224,6 +238,18 @@ extern uint8_t  ide_readb(uint16_t addr, void *priv);
 extern uint8_t  ide_read_alt_status(uint16_t addr, void *priv);
 extern uint16_t ide_readw(uint16_t addr, void *priv);
 
+/* A private PIO ATA channel for a CompactFlash PC Card. The caller decodes
+   card addresses and owns the channel from insertion to removal. */
+typedef struct ide_cf_t ide_cf_t;
+extern int       ide_cf_image_valid(const char *fn);
+extern ide_cf_t *ide_cf_open(const char *fn, int wp, void (*irq)(int, void *), void *priv);
+extern void      ide_cf_close(ide_cf_t *cf);
+extern void      ide_cf_reset(ide_cf_t *cf);
+extern uint8_t   ide_cf_read(ide_cf_t *cf, int reg);
+extern void      ide_cf_write(ide_cf_t *cf, int reg, uint8_t val);
+extern uint16_t  ide_cf_read_data(ide_cf_t *cf);
+extern void      ide_cf_write_data(ide_cf_t *cf, uint16_t val);
+
 extern void ide_set_bus_master(int board,
                                int (*dma)(uint8_t *data, int transfer_length, int total_length, int out, void *priv),
                                void (*set_irq)(uint8_t status, void *priv), void *priv);
@@ -242,6 +268,7 @@ extern int  ide_board_claimed(int board);
 extern int  ide_pci_card_boards(uint32_t taken, int boards[2]);
 extern void ide_pci_boards_init(uint32_t boards);
 extern void ide_board_set_force_ata3(int board, int force_ata3);
+extern void ide_board_set_intrq_callback(int board, void (*cb)(int set, void *priv), void *priv);
 #ifdef EMU_ISAPNP_H
 extern void ide_pnp_config_changed(uint8_t ld, isapnp_device_config_t *config, void *priv);
 extern void ide_pnp_config_changed_opti931(uint8_t ld, isapnp_device_config_t *config, void *priv);

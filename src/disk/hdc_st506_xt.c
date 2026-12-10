@@ -216,6 +216,12 @@
 #define CMD_SET_GEOMETRY_DTC     0xfe /* DTC */
 #define CMD_GET_GEOMETRY_DTC     0xff /* DTC */
 
+/* The DTC parameter block written by CMD_SET_GEOMETRY_DTC and read back by
+   CMD_GET_GEOMETRY_DTC: "DTCCXD01", then cylinders, heads, reduced write
+   current and precompensation cylinders, and so on, padded to 64 bytes. The
+   CXD21A BIOS always transfers all 64 bytes. */
+#define DTC_GEOMETRY_SIZE        64
+
 enum {
     STATE_IDLE,
     STATE_RECEIVE_COMMAND,
@@ -1252,7 +1258,7 @@ write_error:
                     st506_xt_log("ST506: DTC_GET_GEOMETRY(%i) %i\n",
                                  dev->drive_sel, val);
                     dev->buff_pos = 0;
-                    dev->buff_cnt = 16;
+                    dev->buff_cnt = DTC_GEOMETRY_SIZE;
                     dev->status   = STAT_BSY | STAT_REQ;
                     dev->state    = STATE_RECEIVE_DATA;
                     break;
@@ -1274,7 +1280,7 @@ write_error:
                     st506_xt_log("ST506: DTC_GET_GEOMETRY(%i) %i\n",
                                  dev->drive_sel, val);
                     dev->buff_pos = 0;
-                    dev->buff_cnt = 16;
+                    dev->buff_cnt = DTC_GEOMETRY_SIZE;
                     memset(dev->buff, 0x00, dev->buff_cnt);
                     dev->buff[4]  = drive->tracks & 0xff;
                     dev->buff[5]  = (drive->tracks >> 8) & 0xff;
@@ -2319,7 +2325,8 @@ const device_t st506_xt_xebec_device = {
     .available     = xebec_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = NULL
+    .config        = NULL,
+    .short_name    = "IBM/Xebec"
 };
 
 const device_t st506_xt_wdxt_gen_device = {
@@ -2333,7 +2340,8 @@ const device_t st506_xt_wdxt_gen_device = {
     .available     = wdxt_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = NULL
+    .config        = NULL,
+    .short_name    = "WDXT-GEN"
 };
 
 const device_t st506_xt_dtc5150x_device = {
@@ -2347,7 +2355,8 @@ const device_t st506_xt_dtc5150x_device = {
     .available     = dtc5150x_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = dtc_config
+    .config        = dtc_config,
+    .short_name    = "DTC 5150X"
 };
 
 const device_t st506_xt_st11_m_device = {
@@ -2361,7 +2370,8 @@ const device_t st506_xt_st11_m_device = {
     .available     = st11_m_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = st11_config
+    .config        = st11_config,
+    .short_name    = "ST-11M"
 };
 
 const device_t st506_xt_st11_r_device = {
@@ -2375,7 +2385,8 @@ const device_t st506_xt_st11_r_device = {
     .available     = st11_r_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = st11_config
+    .config        = st11_config,
+    .short_name    = "ST-11R"
 };
 
 const device_t st506_xt_wd1002a_wx1_device = {
@@ -2389,7 +2400,8 @@ const device_t st506_xt_wd1002a_wx1_device = {
     .available     = wd1002a_wx1_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = wd_config
+    .config        = wd_config,
+    .short_name    = "WD1002A-WX1"
 };
 
 const device_t st506_xt_wd1002a_wx1_nobios_device = {
@@ -2403,7 +2415,8 @@ const device_t st506_xt_wd1002a_wx1_nobios_device = {
     .available     = wd1002a_wx1_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = wd_nobios_config
+    .config        = wd_nobios_config,
+    .short_name    = "WD1002A-WX1"
 };
 
 const device_t st506_xt_wd1002a_27x_device = {
@@ -2417,7 +2430,8 @@ const device_t st506_xt_wd1002a_27x_device = {
     .available     = wd1002a_27x_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = wd_rll_config
+    .config        = wd_rll_config,
+    .short_name    = "WD1002A-27X"
 };
 
 const device_t st506_xt_wd1004a_wx1_device = {
@@ -2431,7 +2445,8 @@ const device_t st506_xt_wd1004a_wx1_device = {
     .available     = wd1004a_wx1_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = wd1004a_config
+    .config        = wd1004a_config,
+    .short_name    = "WD1004A-WX1"
 };
 
 const device_t st506_xt_wd1004_27x_device = {
@@ -2445,7 +2460,8 @@ const device_t st506_xt_wd1004_27x_device = {
     .available     = wd1004_27x_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = wd1004_rll_config
+    .config        = wd1004_rll_config,
+    .short_name    = "WD1004-27X"
 };
 
 const device_t st506_xt_wd1004a_27x_device = {
@@ -2459,7 +2475,8 @@ const device_t st506_xt_wd1004a_27x_device = {
     .available     = wd1004a_27x_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = wd_rll_config
+    .config        = wd_rll_config,
+    .short_name    = "WD1004a-27X"
 };
 
 const device_t st506_xt_victor_v86p_device = {
@@ -2473,7 +2490,8 @@ const device_t st506_xt_victor_v86p_device = {
     .available     = victor_v86p_available,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = NULL
+    .config        = NULL,
+    .short_name    = "Victor V86P"
 };
 
 const device_t st506_xt_toshiba_t1200_device = {
@@ -2487,5 +2505,6 @@ const device_t st506_xt_toshiba_t1200_device = {
     .available     = NULL,
     .speed_changed = NULL,
     .force_redraw  = NULL,
-    .config        = NULL
+    .config        = NULL,
+    .short_name    = "Toshiba T1200"
 };

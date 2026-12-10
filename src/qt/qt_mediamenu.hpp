@@ -7,6 +7,7 @@
 
 extern "C" {
 #include <86box/86box.h>
+#include <86box/media.h>
 }
 class QMenu;
 
@@ -17,8 +18,10 @@ public:
 
     void refresh(QMenu *parentMenu);
 
-    // because some 86box C-only code needs to call rdisk and
-    // mo eject directly
+    /* Refreshes the menus, tooltips and image history of the drives that changed (media.h); on
+       UI_NOTIFY_MEDIA, on the UI thread. */
+    void mediaChanged();
+
     static std::shared_ptr<MediaMenu> ptr;
 
     void cassetteNewImage();
@@ -56,7 +59,6 @@ public:
     void rdiskSelectImage(int i, bool wp);
     void rdiskMount(int i, const QString &filename, bool wp);
     void rdiskEject(int i);
-    void rdiskReloadPrev(int i);
     void rdiskReload(int index, int slot);
     void rdiskUpdateMenu(int i);
 
@@ -64,7 +66,6 @@ public:
     void moSelectImage(int i, bool wp);
     void moMount(int i, const QString &filename, bool wp);
     void moEject(int i);
-    void moReloadPrev(int i);
     void moReload(int index, int slot);
     void moUpdateMenu(int i);
 
@@ -72,9 +73,15 @@ public:
     void tapeSelectImage(int i, bool wp);
     void tapeMount(int i, const QString &filename, bool wp);
     void tapeEject(int i);
-    void tapeReloadPrev(int i);
     void tapeReload(int index, int slot);
     void tapeUpdateMenu(int i);
+
+    void mdNewImage(int i);
+    void mdSelectImage(int i, bool wp);
+    void mdMount(int i, const QString &filename, bool wp);
+    void mdEject(int i);
+    void mdReload(int index, int slot);
+    void mdUpdateMenu(int i);
 
     void nicConnect(int i);
     void nicDisconnect(int i);
@@ -92,14 +99,16 @@ public:
     static QString usbPortTitle(const struct usb_port_info_t &p);
     static QString usbPortName(const struct usb_port_info_t &p);
 
-public slots:
-    void cdromUpdateUi(int i);
-
-signals:
-    void onCdromUpdateUi(int i);
-
 private:
     QWidget *parentWidget = nullptr;
+
+    void reportMount(media_result_t result, const media_status_t &status, const QString &capacity);
+    void snapshotPaths();
+    void recordHistory(media_kind_t kind, int id);
+    void updateMenu(media_kind_t kind, int id);
+
+    /* What each drive had when the history last looked; the previous image of the next change. */
+    QString lastPaths[MEDIA_KIND_MAX][32];
 
     QMenu             *cassetteMenu = nullptr;
     QMap<int, QMenu *> cartridgeMenus;
@@ -108,6 +117,7 @@ private:
     QMap<int, QMenu *> rdiskMenus;
     QMap<int, QMenu *> moMenus;
     QMap<int, QMenu *> tapeMenus;
+    QMap<int, QMenu *> mdMenus;
     QMap<int, QMenu *> netMenus;
     QMap<int, QMenu *> usbMenus;
     QMap<int, QMenu *> usbPortMenus;
@@ -133,9 +143,9 @@ private:
     int floppyEjectPos;
     int floppyImageHistoryPos[MAX_PREV_IMAGES];
 
-    int cdromMutePos;
-    int cdromEjectPos;
-    int cdromImageHistoryPos[MAX_PREV_IMAGES];
+    int cdromMutePos[32];
+    int cdromEjectPos[32];
+    int cdromImageHistoryPos[32][MAX_PREV_IMAGES];
 
     int rdiskEjectPos;
     int rdiskImageHistoryPos[MAX_PREV_IMAGES];
@@ -145,6 +155,8 @@ private:
 
     int tapeEjectPos;
     int tapeImageHistoryPos[MAX_PREV_IMAGES];
+    int mdEjectPos;
+    int mdImageHistoryPos[MAX_PREV_IMAGES];
 
     int netDisconnPos;
 

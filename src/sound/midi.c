@@ -113,9 +113,7 @@ static const MIDI_OUT_DEVICE midi_out_devices[] = {
     { &cm32l_device         },
     { &cm32ln_device        },
 #endif /*USE_MUNT */
-#ifdef USE_OPL4ML
     { &opl4_midi_device     },
-#endif /* USE_OPL4ML */
 #ifdef USE_SOUNDCANVAS
     { &soundcanvas_device   },
 #endif /* USE_SOUNDCANVAS */
@@ -347,14 +345,14 @@ midi_config_changed(void)
 
     midi_in_close();
 
-    closeal();
+    sound_output_close();
 
     /* The new device sets the MIDI stream's sample rate and buffer size
        (al_set_midi) when it opens, so open it before the output. */
     midi_out_device_init();
     midi_in_device_init();
 
-    inital();
+    sound_output_init();
 }
 
 void
@@ -394,16 +392,20 @@ midi_raw_out_byte(uint8_t val)
     if (midi_out->m_out_device->write && midi_out->m_out_device->write(val))
         return;
 
-    if (midi_out->midi_sysex_start) {
-        passed_ticks = plat_get_ticks() - midi_out->midi_sysex_start;
-        if (passed_ticks < midi_out->midi_sysex_delay)
-            plat_delay_ms(midi_out->midi_sysex_delay - passed_ticks);
+    if (midi_out->midi_sysex_pacing) {
+        passed_ticks = plat_get_ticks() - midi_out->midi_sysex_pace_start;
+        if (passed_ticks < midi_out->midi_sysex_pace_delay)
+            plat_delay_ms(midi_out->midi_sysex_pace_delay - passed_ticks);
+        midi_out->midi_sysex_pacing = 0;
     }
 
     /* Test for a realtime MIDI message */
     if (val >= 0xf8) {
         midi_out->midi_rt_buf[0] = val;
         play_msg(midi_out->midi_rt_buf);
+        midi_out->midi_sysex_pace_delay = 1;
+        midi_out->midi_sysex_pace_start = plat_get_ticks();
+        midi_out->midi_sysex_pacing     = 1;
         return;
     }
 
@@ -432,6 +434,16 @@ midi_raw_out_byte(uint8_t val)
 
                     midi_out->midi_sysex_start = plat_get_ticks();
                 }
+
+                /* Pace SysEx to the 31.25 kbaud MIDI rate (10 bits per byte),
+                   with a 40 ms minimum gap between Roland DT1 messages. */
+                midi_out->midi_sysex_pace_delay = (unsigned int) (((double) midi_out->midi_pos * 10.0) / 31.25) + 1;
+                if ((midi_out->midi_pos > 4) && (midi_out->midi_sysex_data[1] == 0x41) && (midi_out->midi_sysex_data[4] == 0x12) && (midi_out->midi_sysex_pace_delay < 40))
+                    midi_out->midi_sysex_pace_delay = 40;
+                if (midi_out->midi_sysex_start && (midi_out->midi_sysex_delay > midi_out->midi_sysex_pace_delay))
+                    midi_out->midi_sysex_pace_delay = midi_out->midi_sysex_delay;
+                midi_out->midi_sysex_pace_start = plat_get_ticks();
+                midi_out->midi_sysex_pacing     = 1;
             }
         }
     }
@@ -451,6 +463,11 @@ midi_raw_out_byte(uint8_t val)
         if (midi_out->midi_cmd_pos >= midi_out->midi_cmd_len) {
             play_msg(midi_out->midi_cmd_buf);
             midi_out->midi_cmd_pos = 1;
+
+            /* Pace short messages to the 31.25 kbaud MIDI rate as well. */
+            midi_out->midi_sysex_pace_delay = (unsigned int) (((double) midi_out->midi_cmd_len * 10.0) / 31.25) + 1;
+            midi_out->midi_sysex_pace_start = plat_get_ticks();
+            midi_out->midi_sysex_pacing     = 1;
         }
     }
 }
@@ -495,6 +512,7 @@ midi_in_handler(int set,
             mih_first = mih_last = temp;
         else {
             temp->prev = mih_last;
+            mih_last->next = temp;
             mih_last   = temp;
         }
     } else if ((mih_first != NULL) && (mih_last != NULL)) {
@@ -504,30 +522,21 @@ midi_in_handler(int set,
             if (temp == NULL)
                 break;
 
-            if ((temp->msg == msg) && (temp->sysex == sysex) && (temp->priv == priv)) {
+            next = temp->next;
+            if ((temp->msg == msg) && (temp->sysex == sysex) && (temp->remain == remain) && (temp->priv == priv)) {
                 if (temp->prev != NULL)
                     temp->prev->next = temp->next;
+                else
+                    mih_first = temp->next;
 
                 if (temp->next != NULL)
                     temp->next->prev = temp->prev;
-
-                next = temp->next;
-
-                if (temp == mih_first) {
-                    mih_first = NULL;
-                    if (next == NULL)
-                        mih_last = NULL;
-                }
-
-                if (temp == mih_last)
-                    mih_last = NULL;
+                else
+                    mih_last = temp->prev;
 
                 free(temp);
-                temp = next;
-
-                if (next == NULL)
-                    break;
             }
+            temp = next;
         }
     }
 }
