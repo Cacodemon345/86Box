@@ -49,6 +49,38 @@ irda_log(const char *fmt, ...)
 #    define irda_log(fmt, ...)
 #endif
 
+const device_config_t irda_dongle_config[] = {
+    // clang-format off
+    {
+        .name           = "peer",
+        .description    = "Attached peer",
+        .type           = CONFIG_SELECTION,
+        .default_string = NULL,
+        .default_int    = 1,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = {
+            { .description = "None (shared IrDA medium)", .value = 0 },
+            { .description = "IrDA OBEX responder",       .value = 1 },
+            { .description = ""                                      }
+        },
+        .bios           = { { 0 } }
+    },
+    {
+        .name           = "inbox_dir",
+        .description    = "OBEX shared/inbox folder",
+        .type           = CONFIG_DIRNAME,
+        .default_string = "",
+        .default_int    = 0,
+        .file_filter    = NULL,
+        .spinner        = { 0 },
+        .selection      = { { 0 } },
+        .bios           = { { 0 } }
+    },
+    { .name = "", .description = "", .type = CONFIG_END }
+    // clang-format on
+};
+
 static irda_device_t *devices[IRDA_MAX_DEVICES];
 static int            irda_count;
 
@@ -125,4 +157,42 @@ irda_broadcast_data(irda_device_t *broadcaster, uint8_t data)
         if (still_registered)
             dev->write(dev->priv, data);
     }
+}
+
+/* Returns the intersection of baud masks reported by attached transceivers,
+   or IRDA_BAUD_9600 if no transceiver declared capabilities or there is no overlap. */
+uint32_t
+irda_get_baud_mask(const irda_device_t *exclude)
+{
+    uint32_t mask  = 0;
+    int      found = 0;
+
+    for (int i = 0; i < irda_count; i++) {
+        const irda_device_t *dev = devices[i];
+
+        if ((dev == exclude) || (dev->baud_mask == 0))
+            continue;
+
+        if (!found) {
+            mask  = dev->baud_mask;
+            found = 1;
+        } else {
+            mask &= dev->baud_mask;
+        }
+    }
+
+    return (found && (mask != 0)) ? mask : IRDA_BAUD_9600;
+}
+
+void
+irda_attach_configured_peer(void)
+{
+    if (device_get_config_int("peer") == 0)
+        return;
+
+    void       *obex  = device_add_inst(&irda_obex_device, device_get_instance());
+    const char *inbox = device_get_config_string("inbox_dir");
+
+    if ((obex != NULL) && (inbox != NULL) && (inbox[0] != '\0'))
+        irda_obex_set_inbox_dir(obex, inbox);
 }

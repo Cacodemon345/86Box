@@ -43,7 +43,10 @@ add_library(dev OBJECT
     ibm_xma.c
     ibm_xma_isa.c
     mcamem.c
+    ir_actisys.c
     ir_esi9680.c
+    ir_hpsir.c
+    ir_tekram.c
     irda_obex.c
     isamem.c
     isamem_iab.c

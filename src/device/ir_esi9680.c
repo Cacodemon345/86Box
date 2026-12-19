@@ -71,38 +71,6 @@ esi9680_log(void *priv, const char *fmt, ...)
 #    define esi9680_log(priv, fmt, ...)
 #endif
 
-static const device_config_t esi9680_config[] = {
-    // clang-format off
-    {
-        .name           = "peer",
-        .description    = "Attached peer",
-        .type           = CONFIG_SELECTION,
-        .default_string = NULL,
-        .default_int    = 1,
-        .file_filter    = NULL,
-        .spinner        = { 0 },
-        .selection      = {
-            { .description = "None (shared IrDA medium)", .value = 0 },
-            { .description = "IrDA OBEX responder",       .value = 1 },
-            { .description = ""                                      }
-        },
-        .bios           = { { 0 } }
-    },
-    {
-        .name           = "inbox_dir",
-        .description    = "OBEX inbox folder",
-        .type           = CONFIG_DIRNAME,
-        .default_string = "",
-        .default_int    = 0,
-        .file_filter    = NULL,
-        .spinner        = { 0 },
-        .selection      = { { 0 } },
-        .bios           = { { 0 } }
-    },
-    { .name = "", .description = "", .type = CONFIG_END }
-    // clang-format on
-};
-
 /* What has been sent is on its way until the timer says it has arrived. The
    UART polls for data much more often than characters arrive on the infrared
    link, and this keeps the link's own pace regardless of when it does. */
@@ -235,8 +203,9 @@ esi9680_init(UNUSED(const device_t *info))
     fifo8_create(&esi9680->fifo, ESI9680_FIFO_SIZE);
     timer_add(&esi9680->timer, esi9680_timer, esi9680, 0);
 
-    esi9680->irda.write = esi9680_receive;
-    esi9680->irda.priv  = esi9680;
+    esi9680->irda.baud_mask = IRDA_BAUD_9600 | IRDA_BAUD_19200 | IRDA_BAUD_115200;
+    esi9680->irda.write     = esi9680_receive;
+    esi9680->irda.priv      = esi9680;
     irda_register_device(&esi9680->irda);
 
     esi9680->port = char_attach(0, esi9680_read, esi9680_write, esi9680_status,
@@ -244,13 +213,7 @@ esi9680_init(UNUSED(const device_t *info))
     esi9680->log  = char_log_open(esi9680->port, "ESI-9680");
     esi9680_log(esi9680->log, "init()\n");
 
-    if (device_get_config_int("peer") != 0) {
-        void       *obex  = device_add_inst(&irda_obex_device, device_get_instance());
-        const char *inbox = device_get_config_string("inbox_dir");
-
-        if ((obex != NULL) && (inbox != NULL) && (inbox[0] != '\0'))
-            irda_obex_set_inbox_dir(obex, inbox);
-    }
+    irda_attach_configured_peer();
 
     return esi9680;
 }
@@ -281,5 +244,5 @@ const device_t esi9680_device = {
     .available     = NULL,
     .speed_changed = esi9680_speed_changed,
     .force_redraw  = NULL,
-    .config        = esi9680_config
+    .config        = irda_dongle_config
 };

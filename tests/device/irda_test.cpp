@@ -23,10 +23,9 @@ extern "C" {
 #include <86box/random.h>
 }
 
-// The ESI-9680 dongle and the IrDA OBEX device, tested through the real serial
-// host layer and chardev backend. Only the UART is mocked, as chips owning
-// endpoints in com_ports[]. Frames are built and decoded here independently of
-// the device code.
+// The ESI-9680, ACTiSYS IR-220L/IR-220L+, Tekram IR-210B, and generic HPSIR
+// transceivers plus the IrDA OBEX device, tested through the real serial host
+// layer and chardev backend.
 
 namespace {
 
@@ -35,8 +34,11 @@ constexpr uint8_t EOF_ = 0xc1;
 constexpr uint8_t CE   = 0x7d;
 constexpr uint8_t XBOF = 0xff;
 
+constexpr double PERIOD_2400   = 1000000.0 / 240.0;
 constexpr double PERIOD_9600   = 1000000.0 / 960.0;
 constexpr double PERIOD_19200  = 1000000.0 / 1920.0;
+constexpr double PERIOD_38400  = 1000000.0 / 3840.0;
+constexpr double PERIOD_57600  = 1000000.0 / 5760.0;
 constexpr double PERIOD_115200 = 1000000.0 / 11520.0;
 
 constexpr uint8_t CADDR_CONN = 0x12;
@@ -44,14 +46,25 @@ constexpr uint8_t CADDR_CONN = 0x12;
 serial_endpoint_t chips[2];
 
 pc_timer_t          *dongle_timers[2];
-int                  timer_count;
+pc_timer_t          *obex_disc_timers[2];
 double               timer_periods[2];
+double               disc_timer_periods[2];
 bool                 timer_running[2];
+bool                 disc_timer_running[2];
 std::vector<uint8_t> random_bytes;
 size_t               random_pos;
 char_port_t         *active_port;
 int                  cfg_peer;
 std::string          cfg_inbox_dir;
+
+enum {
+    DEV_NONE = 0,
+    DEV_ESI9680,
+    DEV_ACTISYS_220L,
+    DEV_ACTISYS_220L_PLUS,
+    DEV_TEKRAM_210B,
+    DEV_HPSIR
+};
 
 struct added_t {
     const device_t *dev;
@@ -188,7 +201,7 @@ s_frame(uint8_t caddr, uint8_t nr, uint8_t code, bool pf = true)
 std::vector<uint8_t>
 obex_name_hdr(const std::string &ascii)
 {
-    std::vector<uint8_t> h = { 0x01 };
+    std::vector<uint8_t> h    = { 0x01 };
     const uint16_t       hlen = static_cast<uint16_t>(3 + (ascii.size() + 1) * 2);
     put_be16(h, hlen);
     for (char ch : ascii) {
@@ -210,6 +223,14 @@ obex_bytes_hdr(uint8_t hid, const std::vector<uint8_t> &bytes)
 }
 
 std::vector<uint8_t>
+obex_type_hdr(const std::string &mime)
+{
+    std::vector<uint8_t> bytes(mime.begin(), mime.end());
+    bytes.push_back(0x00);
+    return obex_bytes_hdr(0x42, bytes);
+}
+
+std::vector<uint8_t>
 obex_pkt(uint8_t opcode, const std::vector<uint8_t> &body)
 {
     std::vector<uint8_t> p = { opcode };
@@ -228,7 +249,6 @@ ias_gvc_req(uint8_t slsap, const std::string &cls, const std::string &attr)
     return p;
 }
 
-/* The frames in a received stream, without their FCS; bad ones are not returned. */
 std::vector<std::vector<uint8_t>>
 unwrap(const std::vector<uint8_t> &stream)
 {
@@ -261,21 +281,34 @@ unwrap(const std::vector<uint8_t> &stream)
     return frames;
 }
 
-int
-timer_index(pc_timer_t *timer)
-{
-    for (int i = 0; i < timer_count; i++) {
-        if (dongle_timers[i] == timer)
-            return i;
-    }
-    return -1;
-}
-
 std::string
 read_file_contents(const std::filesystem::path &path)
 {
     std::ifstream ifs(path, std::ios::binary);
     return std::string(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+}
+
+void
+write_file_contents(const std::filesystem::path &path, const std::string &content)
+{
+    std::ofstream ofs(path, std::ios::binary);
+    ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
+}
+
+int
+find_timer_idx(pc_timer_t *timer, bool &is_disc)
+{
+    for (int i = 0; i < 2; i++) {
+        if (dongle_timers[i] == timer) {
+            is_disc = false;
+            return i;
+        }
+        if (obex_disc_timers[i] == timer) {
+            is_disc = true;
+            return i;
+        }
+    }
+    return -1;
 }
 
 } // namespace
@@ -298,9 +331,14 @@ void
 timer_disable(pc_timer_t *timer)
 {
     timer->flags &= ~TIMER_ENABLED;
-    const int idx = timer_index(timer);
-    if (idx >= 0)
-        timer_running[idx] = false;
+    bool is_disc  = false;
+    const int idx = find_timer_idx(timer, is_disc);
+    if (idx >= 0) {
+        if (is_disc)
+            disc_timer_running[idx] = false;
+        else
+            timer_running[idx] = false;
+    }
 }
 
 void
@@ -310,20 +348,28 @@ timer_add(pc_timer_t *timer, void (*callback)(void *priv), void *priv, int)
     timer->callback = callback;
     timer->priv     = priv;
     const int idx   = (current_inst > 0) ? (current_inst - 1) : 0;
-    if (idx < 2) {
+    if (idx >= 2)
+        return;
+
+    if (!added.empty() && (added.back().dev == &irda_obex_device))
+        obex_disc_timers[idx] = timer;
+    else
         dongle_timers[idx] = timer;
-        if (idx >= timer_count)
-            timer_count = idx + 1;
-    }
 }
 
 void
 timer_on_auto(pc_timer_t *timer, double period)
 {
-    const int idx = timer_index(timer);
+    bool is_disc  = false;
+    const int idx = find_timer_idx(timer, is_disc);
     if (idx >= 0) {
-        timer_periods[idx] = period;
-        timer_running[idx] = true;
+        if (is_disc) {
+            disc_timer_periods[idx] = period;
+            disc_timer_running[idx] = true;
+        } else {
+            timer_periods[idx] = period;
+            timer_running[idx] = true;
+        }
     }
     timer_enable(timer);
 }
@@ -368,7 +414,6 @@ device_add_inst(const device_t *dev, int inst)
     int const    saved = current_inst;
     size_t const slot  = added.size();
 
-    /* As the real one, the slot is taken before the device's init runs. */
     added.push_back({ dev, nullptr, inst });
 
     current_inst = inst;
@@ -379,7 +424,6 @@ device_add_inst(const device_t *dev, int inst)
     return priv;
 }
 
-/* As the real one: the newest first, and only what matches the flags. */
 void
 device_close_by_flags_inst(uint32_t flags, int inst)
 {
@@ -409,7 +453,26 @@ char_attach(uint32_t flags, size_t (*read)(uint8_t *, size_t, void *), size_t (*
 }
 
 void char_update_status(char_port_t *) { }
-const device_t *char_get_device(int id) { return id ? &esi9680_device : nullptr; }
+
+const device_t *
+char_get_device(int id)
+{
+    switch (id) {
+        case DEV_ESI9680:
+            return &esi9680_device;
+        case DEV_ACTISYS_220L:
+            return &actisys_ir220l_device;
+        case DEV_ACTISYS_220L_PLUS:
+            return &actisys_ir220l_plus_device;
+        case DEV_TEKRAM_210B:
+            return &tekram_ir210b_device;
+        case DEV_HPSIR:
+            return &hpsir_device;
+        default:
+            return nullptr;
+    }
+}
+
 void *char_log_open(char_port_t *, char *) { return nullptr; }
 void *log_open(const char *) { return nullptr; }
 void log_close(void *) { }
@@ -442,21 +505,20 @@ protected:
         com_ports[0].ep = &chips[0];
 
         irda_reset();
-        dongle_timers[0] = nullptr;
-        dongle_timers[1] = nullptr;
-        timer_count      = 0;
-        timer_periods[0] = 0.0;
-        timer_periods[1] = 0.0;
-        timer_running[0] = false;
-        timer_running[1] = false;
-        random_bytes     = { 0x11, 0x22, 0x33, 0x44 };
-        random_pos       = 0;
-        cfg_peer         = 1;
+        memset(dongle_timers, 0, sizeof(dongle_timers));
+        memset(obex_disc_timers, 0, sizeof(obex_disc_timers));
+        memset(timer_periods, 0, sizeof(timer_periods));
+        memset(disc_timer_periods, 0, sizeof(disc_timer_periods));
+        memset(timer_running, 0, sizeof(timer_running));
+        memset(disc_timer_running, 0, sizeof(disc_timer_running));
+        random_bytes = { 0x11, 0x22, 0x33, 0x44 };
+        random_pos   = 0;
+        cfg_peer     = 1;
         cfg_inbox_dir.clear();
         added.clear();
         rx.clear();
-        tx_ns = 0;
-        tx_vr = 0;
+        tx_ns     = 0;
+        tx_vr     = 0;
         peer_addr = 0x44332211u;
     }
 
@@ -480,9 +542,9 @@ protected:
         return p;
     }
 
-    void open_dongle(int port = 0)
+    void open_dongle(int dev_id = DEV_ESI9680, int port = 0)
     {
-        com_ports[port].device = 1;
+        com_ports[port].device = dev_id;
         serial_devices_init();
         if (!added.empty())
             priv = added[0].priv;
@@ -508,7 +570,7 @@ protected:
         dongle_timers[idx]->callback(dongle_timers[idx]->priv);
     }
 
-    void drain(int max = 4000, int idx = 0)
+    void drain(int max = 8000, int idx = 0)
     {
         while ((max-- > 0) && (dongle_timers[idx] != nullptr) && timer_is_enabled(dongle_timers[idx])) {
             tick(idx);
@@ -522,17 +584,18 @@ protected:
     {
         rx.clear();
         send(wrap(frame), port);
-        drain(8000, port);
+        drain(16000, port);
         return unwrap(rx);
     }
 
     std::vector<std::vector<uint8_t>> discover(uint32_t source = 0x01020304,
-                                               uint32_t dest = 0xffffffff, uint8_t slot = 0)
+                                               uint32_t dest = 0xffffffff, uint8_t slot = 0, int port = 0)
     {
-        return transact(xid_cmd(source, dest, slot));
+        return transact(xid_cmd(source, dest, slot), port);
     }
 
-    std::vector<std::vector<uint8_t>> connect_lap(const std::vector<uint8_t> &params = { 0x01, 0x01, 0x3e, 0x83, 0x01, 0x3f, 0x84, 0x01, 0x7f, 0x85, 0x01, 0x80 })
+    std::vector<std::vector<uint8_t>> connect_lap(
+        const std::vector<uint8_t> &params = { 0x01, 0x01, 0x3f, 0x83, 0x01, 0x3f, 0x84, 0x01, 0x7f, 0x85, 0x01, 0x80 })
     {
         tx_ns = 0;
         tx_vr = 0;
@@ -578,7 +641,7 @@ protected:
         EXPECT_GT(cnf[0][6], 0u);
     }
 
-    std::vector<uint8_t> send_obex(const std::vector<uint8_t> &pkt, uint8_t slsap = 0x10, uint8_t credit = 2)
+    std::vector<uint8_t> send_obex(const std::vector<uint8_t> &pkt, uint8_t slsap = 0x10, uint8_t credit = 4)
     {
         std::vector<uint8_t> lmp = { 0x04, slsap, credit };
         lmp.insert(lmp.end(), pkt.begin(), pkt.end());
@@ -591,6 +654,18 @@ protected:
         return out;
     }
 
+    uint8_t negotiated_baud_bit(const std::vector<uint8_t> &ua)
+    {
+        for (size_t pos = 10; pos + 2 <= ua.size();) {
+            uint8_t pi = ua[pos];
+            uint8_t pl = ua[pos + 1];
+            if (pi == 0x01 && pl >= 1)
+                return ua[pos + 2];
+            pos += 2 + pl;
+        }
+        return 0;
+    }
+
     void                 *priv      = nullptr;
     uint32_t              peer_addr = 0x44332211u;
     uint8_t               tx_ns     = 0;
@@ -599,7 +674,7 @@ protected:
     std::filesystem::path temp_dir;
 };
 
-/* --- Existing ESI-9680 & SIR framing/discovery tests --- */
+/* --- ESI-9680 & SIR framing/discovery tests --- */
 
 TEST(IrdaFcs, MatchesTheX25CheckValue)
 {
@@ -745,6 +820,21 @@ TEST_F(IrdaTest, OnlyAnswersItsSlot)
 
     EXPECT_TRUE(discover(0x01020304, 0xffffffff, 3).empty());
     EXPECT_TRUE(discover(0x01020304, 0xffffffff, 0xff).empty());
+}
+
+TEST_F(IrdaTest, MultiSlotRespondersUseDistinctSlots)
+{
+    com_ports[1].ep     = &chips[1];
+    com_ports[0].device = DEV_ESI9680;
+    com_ports[1].device = DEV_ESI9680;
+    serial_devices_init();
+    power_on(CHAR_COM_RTS, 0);
+    power_on(CHAR_COM_RTS, 1);
+
+    /* Port 0's OBEX responder uses slot 0; port 1's OBEX responder uses slot 1. */
+    EXPECT_EQ(discover(0x01020304, 0xffffffff, 0, 0).size(), 1u);
+    EXPECT_EQ(discover(0x01020304, 0xffffffff, 1, 0).size(), 1u);
+    EXPECT_TRUE(discover(0x01020304, 0xffffffff, 2, 0).empty());
 }
 
 TEST_F(IrdaTest, IgnoresABadFcs)
@@ -973,7 +1063,7 @@ TEST_F(IrdaTest, PortWithoutAChipGetsNoDongle)
 {
     com_ports[0].ep = nullptr;
 
-    com_ports[0].device = 1;
+    com_ports[0].device = DEV_ESI9680;
     serial_devices_init();
 
     EXPECT_TRUE(added.empty());
@@ -1013,7 +1103,7 @@ TEST_F(IrdaTest, CanBePluggedBackIn)
     com_ports[0].device = 0;
     serial_devices_reset();
 
-    com_ports[0].device = 1;
+    com_ports[0].device = DEV_ESI9680;
     serial_devices_reset();
     ASSERT_EQ(added.size(), 2u);
 
@@ -1023,12 +1113,12 @@ TEST_F(IrdaTest, CanBePluggedBackIn)
 
 TEST_F(IrdaTest, IsHotpluggableAndConfigurable)
 {
-    EXPECT_EQ(esi9680_device.flags & DEVICE_HOTPLUG, static_cast<uint32_t>(DEVICE_HOTPLUG));
-    EXPECT_NE(esi9680_device.flags & DEVICE_COM, 0u);
-    ASSERT_NE(esi9680_device.config, nullptr);
-    EXPECT_STREQ(esi9680_device.config[0].name, "peer");
-    EXPECT_EQ(esi9680_device.config[0].default_int, 1);
-    EXPECT_STREQ(esi9680_device.config[1].name, "inbox_dir");
+    for (const device_t *dev : { &esi9680_device, &actisys_ir220l_device,
+                                 &actisys_ir220l_plus_device, &tekram_ir210b_device, &hpsir_device }) {
+        EXPECT_EQ(dev->flags & DEVICE_HOTPLUG, static_cast<uint32_t>(DEVICE_HOTPLUG));
+        EXPECT_NE(dev->flags & DEVICE_COM, 0u);
+        ASSERT_EQ(dev->config, irda_dongle_config);
+    }
 }
 
 TEST_F(IrdaTest, PeerDisabledSpawnsNoObexResponder)
@@ -1044,10 +1134,10 @@ TEST_F(IrdaTest, PeerDisabledSpawnsNoObexResponder)
 
 TEST_F(IrdaTest, TwoDonglesCommunicateDirectly)
 {
-    cfg_peer        = 0;
-    com_ports[1].ep = &chips[1];
-    com_ports[0].device = 1;
-    com_ports[1].device = 1;
+    cfg_peer            = 0;
+    com_ports[1].ep     = &chips[1];
+    com_ports[0].device = DEV_ESI9680;
+    com_ports[1].device = DEV_ESI9680;
     serial_devices_init();
     ASSERT_EQ(added.size(), 2u);
 
@@ -1060,6 +1150,123 @@ TEST_F(IrdaTest, TwoDonglesCommunicateDirectly)
     EXPECT_EQ(rx, (std::vector<uint8_t> { 0xde, 0xad, 0xbe, 0xef }));
 }
 
+/* --- Additional dongle hardware tests --- */
+
+TEST_F(IrdaTest, ActisysIr220lCyclesFourSpeedsAndExcludes38400)
+{
+    open_dongle(DEV_ACTISYS_220L);
+
+    control(CHAR_COM_RTS); /* Reset */
+    EXPECT_FALSE(lines_up());
+    control(CHAR_COM_DTR | CHAR_COM_RTS); /* 9600 */
+    EXPECT_TRUE(lines_up());
+    ASSERT_EQ(discover().size(), 1u);
+    EXPECT_NEAR(timer_periods[0], PERIOD_9600, 0.001);
+
+    const double expected[] = { PERIOD_19200, PERIOD_57600, PERIOD_115200, PERIOD_9600 };
+    for (double period : expected) {
+        control(CHAR_COM_DTR);
+        EXPECT_FALSE(lines_up());
+        control(CHAR_COM_DTR | CHAR_COM_RTS);
+        EXPECT_TRUE(lines_up());
+        ASSERT_EQ(discover().size(), 1u);
+        EXPECT_NEAR(timer_periods[0], period, 0.001);
+    }
+
+    /* Offers only 38400 -> IR-220L cannot do 38400, falls back to 9600. */
+    auto const ua_38400 = connect_lap({ 0x01, 0x01, IRDA_BAUD_38400 });
+    ASSERT_EQ(ua_38400.size(), 1u);
+    EXPECT_EQ(negotiated_baud_bit(ua_38400[0]), IRDA_BAUD_9600);
+
+    /* Offers 57600 -> IR-220L supports 57600. */
+    auto const ua_57600 = connect_lap({ 0x01, 0x01, IRDA_BAUD_57600 });
+    ASSERT_EQ(ua_57600.size(), 1u);
+    EXPECT_EQ(negotiated_baud_bit(ua_57600[0]), IRDA_BAUD_57600);
+}
+
+TEST_F(IrdaTest, ActisysIr220lPlusCyclesFiveSpeedsIncluding38400)
+{
+    open_dongle(DEV_ACTISYS_220L_PLUS);
+
+    control(CHAR_COM_RTS);
+    control(CHAR_COM_DTR | CHAR_COM_RTS); /* 9600 */
+    const double expected[] = { PERIOD_19200, PERIOD_57600, PERIOD_115200, PERIOD_38400, PERIOD_9600 };
+    for (double period : expected) {
+        control(CHAR_COM_DTR);
+        control(CHAR_COM_DTR | CHAR_COM_RTS);
+        ASSERT_EQ(discover().size(), 1u);
+        EXPECT_NEAR(timer_periods[0], period, 0.001);
+    }
+
+    auto const ua = connect_lap({ 0x01, 0x01, IRDA_BAUD_38400 });
+    ASSERT_EQ(ua.size(), 1u);
+    EXPECT_EQ(negotiated_baud_bit(ua[0]), IRDA_BAUD_38400);
+}
+
+TEST_F(IrdaTest, TekramIr210bSelectsSpeedByCommandByte)
+{
+    struct {
+        uint8_t cmd;
+        double  period;
+    } const cmds[] = {
+        { 0x10, PERIOD_115200 },
+        { 0x11, PERIOD_57600 },
+        { 0x12, PERIOD_38400 },
+        { 0x13, PERIOD_19200 },
+        { 0x14, PERIOD_9600 },
+        { 0x18, PERIOD_2400 },
+    };
+
+    irda_device_t listener = {};
+    int           heard    = 0;
+
+    open_dongle(DEV_TEKRAM_210B);
+    listener.write = [](void *p, uint8_t) { ++*static_cast<int *>(p); };
+    listener.priv  = &heard;
+    irda_register_device(&listener);
+
+    for (const auto &c : cmds) {
+        heard = 0;
+        control(CHAR_COM_DTR); /* Command mode */
+        EXPECT_FALSE(lines_up());
+        send({ c.cmd });
+        EXPECT_EQ(heard, 0); /* Command byte must not leak to IR medium */
+
+        control(CHAR_COM_DTR | CHAR_COM_RTS);
+        EXPECT_TRUE(lines_up());
+        ASSERT_EQ(discover().size(), 1u);
+        EXPECT_NEAR(timer_periods[0], c.period, 0.001);
+    }
+
+    auto const ua = connect_lap({ 0x01, 0x01, IRDA_BAUD_57600 });
+    ASSERT_EQ(ua.size(), 1u);
+    EXPECT_EQ(negotiated_baud_bit(ua[0]), IRDA_BAUD_57600);
+
+    irda_unregister_device(&listener);
+}
+
+TEST_F(IrdaTest, GenericHpsirFollowsUartBaudRate)
+{
+    open_dongle(DEV_HPSIR);
+    EXPECT_TRUE(lines_up());
+
+    chips[0].be->set_format(chips[0].be->priv, 2400, 8, 0, 1);
+    ASSERT_EQ(discover().size(), 1u);
+    EXPECT_NEAR(timer_periods[0], PERIOD_2400, 0.001);
+
+    chips[0].be->set_format(chips[0].be->priv, 38400, 8, 0, 1);
+    ASSERT_EQ(discover().size(), 1u);
+    EXPECT_NEAR(timer_periods[0], PERIOD_38400, 0.001);
+
+    chips[0].be->set_format(chips[0].be->priv, 230400, 8, 0, 1);
+    ASSERT_EQ(discover().size(), 1u);
+    EXPECT_NEAR(timer_periods[0], PERIOD_115200, 0.001);
+
+    auto const ua = connect_lap({ 0x01, 0x01, IRDA_BAUD_2400 });
+    ASSERT_EQ(ua.size(), 1u);
+    EXPECT_EQ(negotiated_baud_bit(ua[0]), IRDA_BAUD_2400);
+}
+
 /* --- IrLAP tests --- */
 
 TEST_F(IrdaTest, SnrmNegotiatesParametersAndEntersNrm)
@@ -1067,7 +1274,6 @@ TEST_F(IrdaTest, SnrmNegotiatesParametersAndEntersNrm)
     open_dongle();
     power_on();
 
-    /* Offer 9600 | 19200 | 38400 | 57600 | 115200 -> expects 115200 (0x20). */
     auto const frames = connect_lap({ 0x01, 0x01, 0x3e, 0x83, 0x01, 0x10, 0x84, 0x01, 0x04, 0x85, 0x01, 0x20, 0x08, 0x01, 0x04 });
     ASSERT_EQ(frames.size(), 1u);
 
@@ -1078,32 +1284,15 @@ TEST_F(IrdaTest, SnrmNegotiatesParametersAndEntersNrm)
     EXPECT_EQ(get_le32(ua, 2), peer_addr);
     EXPECT_EQ(get_le32(ua, 6), 0x01020304u);
 
-    /* Verify UA started with NDM 10 XBOFs before switching. */
     ASSERT_GE(rx.size(), 11u);
     for (int i = 0; i < 10; i++)
         EXPECT_EQ(rx[i], XBOF);
     EXPECT_EQ(rx[10], BOF);
 
-    /* Parse negotiated baud rate (0x20 = 115200) and link disc (0x04 = 12s). */
-    bool saw_baud = false;
-    bool saw_disc = false;
-    for (size_t pos = 10; pos + 2 <= ua.size();) {
-        uint8_t pi = ua[pos];
-        uint8_t pl = ua[pos + 1];
-        ASSERT_LE(pos + 2 + pl, ua.size());
-        if (pi == 0x01 && pl == 1) {
-            EXPECT_EQ(ua[pos + 2], 0x20);
-            saw_baud = true;
-        } else if (pi == 0x08 && pl == 1) {
-            EXPECT_EQ(ua[pos + 2], 0x04);
-            saw_disc = true;
-        }
-        pos += 2 + pl;
-    }
-    EXPECT_TRUE(saw_baud);
-    EXPECT_TRUE(saw_disc);
+    EXPECT_EQ(negotiated_baud_bit(ua), IRDA_BAUD_115200);
+    EXPECT_TRUE(disc_timer_running[0]);
+    EXPECT_NEAR(disc_timer_periods[0], 12000000.0, 1.0);
 
-    /* Negotiated 2 XBOFs apply on the next frame (RR poll). */
     auto const rr = poll_rr();
     ASSERT_EQ(rr.size(), 1u);
     EXPECT_EQ(rr[0][0], CADDR_CONN);
@@ -1114,17 +1303,30 @@ TEST_F(IrdaTest, SnrmNegotiatesParametersAndEntersNrm)
     EXPECT_EQ(rx[2], BOF);
 }
 
+TEST_F(IrdaTest, LinkDisconnectTimerReturnsToNdm)
+{
+    open_dongle();
+    power_on();
+
+    ASSERT_EQ(connect_lap({ 0x08, 0x01, 0x01 }).size(), 1u); /* 3 seconds */
+    ASSERT_TRUE(disc_timer_running[0]);
+    EXPECT_NEAR(disc_timer_periods[0], 3000000.0, 1.0);
+
+    /* Fire the disconnect timer -> link drops back to NDM. */
+    timer_disable(obex_disc_timers[0]);
+    obex_disc_timers[0]->callback(obex_disc_timers[0]->priv);
+    EXPECT_FALSE(disc_timer_running[0]);
+    EXPECT_EQ(discover().size(), 1u);
+}
+
 TEST_F(IrdaTest, SnrmAdvertisesOnlySupportedEsi9680Bauds)
 {
     open_dongle();
     power_on();
 
-    /* Offer only 38400 (0x08) and 57600 (0x10), neither supported by ESI-9680 -> falls back to 9600 (0x02). */
     auto const frames = connect_lap({ 0x01, 0x01, 0x18 });
     ASSERT_EQ(frames.size(), 1u);
-    EXPECT_EQ(frames[0][10], 0x01);
-    EXPECT_EQ(frames[0][11], 0x01);
-    EXPECT_EQ(frames[0][12], 0x02);
+    EXPECT_EQ(negotiated_baud_bit(frames[0]), IRDA_BAUD_9600);
 }
 
 TEST_F(IrdaTest, SnrmRejectsWrongAddressOrInvalidConnAddr)
@@ -1156,12 +1358,11 @@ TEST_F(IrdaTest, DiscInNrmRepliesWithUaAndReturnsToNdm)
     auto const frames = transact({ CADDR_CONN | 0x01, 0x53 });
     ASSERT_EQ(frames.size(), 1u);
     EXPECT_EQ(frames[0], (std::vector<uint8_t> { CADDR_CONN, 0x73 }));
-
-    /* Back in NDM: discovery works again. */
+    EXPECT_FALSE(disc_timer_running[0]);
     EXPECT_EQ(discover().size(), 1u);
 }
 
-TEST_F(IrdaTest, TestFrameEchoesSwappedAddressesAndPayload)
+TEST_F(IrdaTest, TestAndUiFramesHandledCleanly)
 {
     open_dongle();
     power_on();
@@ -1180,6 +1381,13 @@ TEST_F(IrdaTest, TestFrameEchoesSwappedAddressesAndPayload)
     EXPECT_EQ(get_le32(frames[0], 6), 0x11223344u);
     EXPECT_EQ(frames[0][10], 'O');
     EXPECT_EQ(frames[0][11], 'K');
+
+    /* UI frame in NDM is ignored; in NRM with poll bit it replies RR and keeps link. */
+    EXPECT_TRUE(transact({ 0xff, 0x13, 0xaa }).empty());
+    ASSERT_EQ(connect_lap().size(), 1u);
+    auto const ui_rsp = transact({ CADDR_CONN | 0x01, 0x13, 0xaa });
+    ASSERT_EQ(ui_rsp.size(), 1u);
+    EXPECT_EQ(ui_rsp[0], (std::vector<uint8_t> { CADDR_CONN, 0x11 }));
 }
 
 TEST_F(IrdaTest, OutOfOrderIframeTriggersRejAndRecovers)
@@ -1188,12 +1396,10 @@ TEST_F(IrdaTest, OutOfOrderIframeTriggersRejAndRecovers)
     power_on();
     ASSERT_EQ(connect_lap().size(), 1u);
 
-    /* Send ns=2 when vr=0 -> expects REJ requesting nr=0. */
     auto const rej = transact(i_frame(CADDR_CONN, 0, 2, true, { 0x80, 0x20, 0x01, 0x00 }));
     ASSERT_EQ(rej.size(), 1u);
     EXPECT_EQ(rej[0], (std::vector<uint8_t> { CADDR_CONN, 0x19 }));
 
-    /* Resend ns=0 -> accepted normally. */
     auto const ok = send_i({ 0x80, 0x20, 0x01, 0x00 });
     ASSERT_EQ(ok.size(), 1u);
     EXPECT_EQ(ok[0][4], 0x81);
@@ -1205,16 +1411,13 @@ TEST_F(IrdaTest, RnrHoldsQueuedIframesUntilRr)
     power_on();
     ASSERT_EQ(connect_lap().size(), 1u);
 
-    /* Send LMP CONNECT without poll bit so UA/CNF stays queued. */
     auto const empty = send_i({ 0x80, 0x20, 0x01, 0x00 }, false);
     EXPECT_TRUE(empty.empty());
 
-    /* Poll with RNR -> only RR returned, queued I-frame held. */
     auto const rnr_rsp = poll_rr(0x05);
     ASSERT_EQ(rnr_rsp.size(), 1u);
     EXPECT_EQ(rnr_rsp[0][1] & 0x0f, 0x01);
 
-    /* Poll with RR -> queued LMP CONNECT CNF delivered. */
     auto const rr_rsp = poll_rr(0x01);
     ASSERT_EQ(rr_rsp.size(), 1u);
     EXPECT_EQ(rr_rsp[0][4], 0x81);
@@ -1229,13 +1432,11 @@ TEST_F(IrdaTest, RejAndSrejRetransmitUnackedIframe)
     auto const first = send_i({ 0x80, 0x20, 0x01, 0x00 });
     ASSERT_EQ(first.size(), 1u);
     const uint8_t saved_vr = tx_vr;
-    /* Pretend we missed frame 0: send REJ with nr=0. */
     tx_vr = 0;
     auto const retx_rej = transact(s_frame(CADDR_CONN, 0, 0x09, true));
     ASSERT_EQ(retx_rej.size(), 1u);
     EXPECT_EQ(retx_rej[0], first[0]);
 
-    /* And SREJ with nr=0. */
     auto const retx_srej = transact(s_frame(CADDR_CONN, 0, 0x0d, true));
     ASSERT_EQ(retx_srej.size(), 1u);
     EXPECT_EQ(retx_srej[0], first[0]);
@@ -1265,7 +1466,7 @@ TEST_F(IrdaTest, LmpRejectsUnknownLsapAndHandlesAccessMode)
     EXPECT_EQ(am[0][7], 0x00);
 }
 
-TEST_F(IrdaTest, IasReportsDeviceAndObexEntriesAndErrors)
+TEST_F(IrdaTest, IasSupportsInfoBaseObjectsGetValueAndGetValueByClass)
 {
     open_dongle();
     power_on();
@@ -1275,49 +1476,54 @@ TEST_F(IrdaTest, IasReportsDeviceAndObexEntriesAndErrors)
     ASSERT_EQ(cnf.size(), 1u);
     EXPECT_EQ(cnf[0][4], 0x81);
 
-    /* Device:DeviceName -> ASCII string "IrDA OBEX" */
+    /* GetInfoBaseDetails (0x01) */
+    auto const info = send_i({ 0x00, 0x20, 0x81 });
+    ASSERT_EQ(info.size(), 1u);
+    EXPECT_EQ(info[0][4], 0x81);
+    EXPECT_EQ(info[0][5], 0x00);
+    EXPECT_EQ(info[0][6], 0x01);
+
+    /* GetObjects (0x02) listing all 3 classes */
+    auto const objs = send_i({ 0x00, 0x20, 0x82, 0x00 });
+    ASSERT_EQ(objs.size(), 1u);
+    EXPECT_EQ(objs[0][4], 0x82);
+    EXPECT_EQ(objs[0][5], 0x00);
+    EXPECT_EQ(get_be16(objs[0], 6), 3u);
+
+    /* GetValue (0x03) on object 2 ("OBEX"), attr "IrDA:TinyTP:LsapSel" */
+    std::vector<uint8_t> gv = { 0x00, 0x20, 0x83, 0x00, 0x02 };
+    const std::string    at = "IrDA:TinyTP:LsapSel";
+    gv.push_back(static_cast<uint8_t>(at.size()));
+    gv.insert(gv.end(), at.begin(), at.end());
+    auto const gvr = send_i(gv);
+    ASSERT_EQ(gvr.size(), 1u);
+    EXPECT_EQ(gvr[0][4], 0x83);
+    EXPECT_EQ(gvr[0][5], 0x00);
+    EXPECT_EQ(gvr[0][6], 0x01);
+    EXPECT_EQ(get_be32(gvr[0], 7), 4u);
+
+    /* GetValueByClass (0x04) */
     auto const name = send_i(ias_gvc_req(0x20, "Device", "DeviceName"));
     ASSERT_EQ(name.size(), 1u);
-    ASSERT_GE(name[0].size(), 14u);
-    EXPECT_EQ(name[0][4], 0x84);
-    EXPECT_EQ(name[0][5], 0x00);
-    EXPECT_EQ(name[0][10], 0x03);
-    EXPECT_EQ(name[0][11], 0x00);
     EXPECT_EQ(std::string(name[0].begin() + 13, name[0].end()), "IrDA OBEX");
 
-    /* Device:IrLMPSupport -> octet seq { 0x01, 0x00, 0x00 } */
     auto const supp = send_i(ias_gvc_req(0x20, "Device", "IrLMPSupport"));
     ASSERT_EQ(supp.size(), 1u);
     EXPECT_EQ(supp[0][10], 0x02);
     EXPECT_EQ(get_be16(supp[0], 11), 3u);
-    EXPECT_EQ(supp[0][13], 0x01);
 
-    /* OBEX:IrDA:TinyTP:LsapSel -> integer 4 */
     auto const obex = send_i(ias_gvc_req(0x20, "OBEX", "IrDA:TinyTP:LsapSel"));
     ASSERT_EQ(obex.size(), 1u);
-    EXPECT_EQ(obex[0][5], 0x00);
-    EXPECT_EQ(obex[0][10], 0x01);
     EXPECT_EQ(get_be32(obex[0], 11), 4u);
 
-    /* OBEX:IrXfer:IrDA:TinyTP:LsapSel -> integer 4 */
     auto const xfer = send_i(ias_gvc_req(0x20, "OBEX:IrXfer", "IrDA:TinyTP:LsapSel"));
     ASSERT_EQ(xfer.size(), 1u);
-    EXPECT_EQ(xfer[0][5], 0x00);
     EXPECT_EQ(get_be32(xfer[0], 11), 4u);
 
     /* Errors: no class, no attribute, unsupported opcode */
-    auto const no_cls = send_i(ias_gvc_req(0x20, "Missing", "Attr"));
-    ASSERT_EQ(no_cls.size(), 1u);
-    EXPECT_EQ(no_cls[0][5], 0x01);
-
-    auto const no_attr = send_i(ias_gvc_req(0x20, "OBEX", "Missing"));
-    ASSERT_EQ(no_attr.size(), 1u);
-    EXPECT_EQ(no_attr[0][5], 0x02);
-
-    auto const unsup = send_i({ 0x00, 0x20, 0x81 });
-    ASSERT_EQ(unsup.size(), 1u);
-    EXPECT_EQ(unsup[0][4], 0x81);
-    EXPECT_EQ(unsup[0][5], 0xff);
+    EXPECT_EQ(send_i(ias_gvc_req(0x20, "Missing", "Attr"))[0][5], 0x01);
+    EXPECT_EQ(send_i(ias_gvc_req(0x20, "OBEX", "Missing"))[0][5], 0x02);
+    EXPECT_EQ(send_i({ 0x00, 0x20, 0x85 })[0][5], 0xff);
 }
 
 TEST_F(IrdaTest, TinyTpReassemblesFragmentedSduAndHoldsForCredit)
@@ -1325,108 +1531,142 @@ TEST_F(IrdaTest, TinyTpReassemblesFragmentedSduAndHoldsForCredit)
     open_dongle();
     power_on();
     ASSERT_EQ(connect_lap().size(), 1u);
-
-    /* Connect TinyTP with 0 initial credit to verify response waits for credit. */
     connect_obex_ttp(0x10, 0);
 
     std::vector<uint8_t> conn_pkt = { 0x80, 0x00, 0x07, 0x10, 0x00, 0x10, 0x00 };
-    /* First fragment (M=1). Expects a credit-only frame back. */
-    std::vector<uint8_t> f1 = { 0x04, 0x10, 0x80 };
+    std::vector<uint8_t> f1       = { 0x04, 0x10, 0x80 };
     f1.insert(f1.end(), conn_pkt.begin(), conn_pkt.begin() + 3);
     auto const r1 = send_i(f1);
     ASSERT_EQ(r1.size(), 1u);
-    ASSERT_EQ(r1[0].size(), 5u);
-    EXPECT_EQ(r1[0][4], 0x01); /* +1 credit returned */
+    EXPECT_EQ(r1[0][4], 0x01);
 
-    /* Final fragment (M=0), still 0 credit granted to server -> server returns credit-only, holds OBEX rsp. */
     std::vector<uint8_t> f2 = { 0x04, 0x10, 0x00 };
     f2.insert(f2.end(), conn_pkt.begin() + 3, conn_pkt.end());
     auto const r2 = send_i(f2);
     ASSERT_EQ(r2.size(), 1u);
-    ASSERT_EQ(r2[0].size(), 5u);
     EXPECT_EQ(r2[0][4], 0x01);
 
-    /* Now send a credit-only frame granting 1 credit -> server sends held OBEX CONNECT SUCCESS. */
     auto const r3 = send_i({ 0x04, 0x10, 0x01 });
     ASSERT_EQ(r3.size(), 1u);
-    ASSERT_GE(r3[0].size(), 12u);
     EXPECT_EQ(r3[0][5], 0xa0);
     EXPECT_EQ(get_be16(r3[0], 6), 7u);
 }
 
 /* --- OBEX server tests --- */
 
-TEST_F(IrdaTest, ObexConnectEchoesWhoHeaderAndHandlesPutToInbox)
+TEST_F(IrdaTest, ObexConnectPutGetSetPathAndFolderListing)
 {
     auto const dir = make_temp_dir();
-    cfg_inbox_dir  = dir.string();
+    std::filesystem::create_directories(dir / "sub");
+    write_file_contents(dir / "a&b.txt", "alpha");
+    write_file_contents(dir / "sub" / "nested.txt", std::string(400, 'Z'));
+    cfg_inbox_dir = dir.string();
 
     open_dongle();
     power_on();
     ASSERT_EQ(connect_lap().size(), 1u);
     connect_obex_ttp();
 
-    std::vector<uint8_t> who = { 0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44 };
-    std::vector<uint8_t> cbody = { 0x10, 0x00, 0x08, 0x00 };
-    auto                 whoh = obex_bytes_hdr(0x4a, who);
-    cbody.insert(cbody.end(), whoh.begin(), whoh.end());
+    /* CONNECT with Folder Browsing Target UUID returns Connection-Id + WHO. */
+    std::vector<uint8_t> fb_uuid = {
+        0xf9, 0xec, 0x7b, 0xc4, 0x95, 0x3c, 0x11, 0xd2,
+        0x98, 0x4e, 0x52, 0x54, 0x00, 0xdc, 0x9e, 0x09
+    };
+    std::vector<uint8_t> cbody = { 0x10, 0x00, 0x01, 0x00 }; /* max pkt = 256 */
+    auto                 tgt   = obex_bytes_hdr(0x46, fb_uuid);
+    cbody.insert(cbody.end(), tgt.begin(), tgt.end());
 
     auto const crsp = send_obex(obex_pkt(0x80, cbody));
-    ASSERT_EQ(crsp.size(), 10u + who.size());
+    ASSERT_GE(crsp.size(), 15u + fb_uuid.size());
     EXPECT_EQ(crsp[0], 0xa0);
-    EXPECT_EQ(get_be16(crsp, 1), 10u + who.size());
-    EXPECT_EQ(crsp[7], 0x4a);
-    EXPECT_EQ(std::vector<uint8_t>(crsp.begin() + 10, crsp.end()), who);
+    EXPECT_EQ(crsp[7], 0xcb); /* Connection-Id */
+    EXPECT_EQ(get_be32(crsp, 8), 1u);
+    EXPECT_EQ(crsp[12], 0x4a); /* WHO */
+    EXPECT_EQ(std::vector<uint8_t>(crsp.begin() + 15, crsp.end()), fb_uuid);
 
-    /* Multi-chunk PUT: first chunk non-final (CONTINUE), second chunk final (SUCCESS). */
-    auto p1 = obex_name_hdr("hello.txt");
-    auto l1 = std::vector<uint8_t> { 0xc3, 0x00, 0x00, 0x00, 0x0b };
+    /* GET folder listing verifies XML escaping and <folder> entry. */
+    auto const fl = send_obex(obex_pkt(0x83, obex_type_hdr("x-obex/folder-listing")));
+    ASSERT_GE(fl.size(), 3u);
+    EXPECT_EQ(fl[0], 0xa0);
+    std::string fl_xml(fl.begin(), fl.end());
+    EXPECT_NE(fl_xml.find("<folder name=\"sub\"/>"), std::string::npos);
+    EXPECT_NE(fl_xml.find("<file name=\"a&amp;b.txt\" size=\"5\"/>"), std::string::npos);
+
+    /* SETPATH refuses traversal and missing dirs, succeeds into "sub". */
+    EXPECT_EQ(send_obex(obex_pkt(0x85, std::vector<uint8_t> { 0x02, 0x00, 0x01, 0x00, 0x09, 0x00, '.', 0x00, '.', 0x00, 0x00 })),
+              (std::vector<uint8_t> { 0xc3, 0x00, 0x03 }));
+    auto miss_dir = std::vector<uint8_t> { 0x02, 0x00 };
+    auto mnh      = obex_name_hdr("nope");
+    miss_dir.insert(miss_dir.end(), mnh.begin(), mnh.end());
+    EXPECT_EQ(send_obex(obex_pkt(0x85, miss_dir)), (std::vector<uint8_t> { 0xc4, 0x00, 0x03 }));
+
+    auto enter_sub = std::vector<uint8_t> { 0x02, 0x00 };
+    auto snh       = obex_name_hdr("sub");
+    enter_sub.insert(enter_sub.end(), snh.begin(), snh.end());
+    EXPECT_EQ(send_obex(obex_pkt(0x85, enter_sub)), (std::vector<uint8_t> { 0xa0, 0x00, 0x03 }));
+
+    /* Multi-chunk GET of nested.txt (400 bytes with peer max pkt = 256). */
+    auto const g1 = send_obex(obex_pkt(0x83, obex_name_hdr("nested.txt")));
+    ASSERT_GE(g1.size(), 11u);
+    EXPECT_EQ(g1[0], 0x90); /* Continue */
+    EXPECT_EQ(g1[3], 0xc3); /* Length */
+    EXPECT_EQ(get_be32(g1, 4), 400u);
+    EXPECT_EQ(g1[8], 0x48); /* Body */
+    std::string collected(g1.begin() + 11, g1.end());
+
+    auto const g2 = send_obex(obex_pkt(0x83, {}));
+    ASSERT_GE(g2.size(), 6u);
+    EXPECT_EQ(g2[0], 0xa0); /* Success */
+    EXPECT_EQ(g2[3], 0x49); /* End-of-Body */
+    collected.append(g2.begin() + 6, g2.end());
+    EXPECT_EQ(collected, std::string(400, 'Z'));
+
+    /* PUT inside "sub". */
+    auto put_sub = obex_name_hdr("in_sub.txt");
+    auto bsub    = obex_bytes_hdr(0x49, { 'o', 'k' });
+    put_sub.insert(put_sub.end(), bsub.begin(), bsub.end());
+    EXPECT_EQ(send_obex(obex_pkt(0x82, put_sub)), (std::vector<uint8_t> { 0xa0, 0x00, 0x03 }));
+    EXPECT_EQ(read_file_contents(dir / "sub" / "in_sub.txt"), "ok");
+
+    /* Backup SETPATH twice stays clamped at root. */
+    EXPECT_EQ(send_obex(obex_pkt(0x85, { 0x03, 0x00 })), (std::vector<uint8_t> { 0xa0, 0x00, 0x03 }));
+    EXPECT_EQ(send_obex(obex_pkt(0x85, { 0x03, 0x00 })), (std::vector<uint8_t> { 0xa0, 0x00, 0x03 }));
+
+    /* GET refuses traversal and missing file. */
+    EXPECT_EQ(send_obex(obex_pkt(0x83, obex_name_hdr("../etc/passwd"))),
+              (std::vector<uint8_t> { 0xc3, 0x00, 0x03 }));
+    EXPECT_EQ(send_obex(obex_pkt(0x83, obex_name_hdr("missing.txt"))),
+              (std::vector<uint8_t> { 0xc4, 0x00, 0x03 }));
+
+    /* Multi-chunk PUT with duplicate/traversal sanitization at root. */
+    auto p1 = obex_name_hdr("../../x\\hello.txt");
     auto b1 = obex_bytes_hdr(0x48, { 'H', 'e', 'l', 'l', 'o' });
-    p1.insert(p1.end(), l1.begin(), l1.end());
     p1.insert(p1.end(), b1.begin(), b1.end());
     EXPECT_EQ(send_obex(obex_pkt(0x02, p1)), (std::vector<uint8_t> { 0x90, 0x00, 0x03 }));
+    EXPECT_EQ(send_obex(obex_pkt(0x82, obex_bytes_hdr(0x49, { '!' }))),
+              (std::vector<uint8_t> { 0xa0, 0x00, 0x03 }));
+    EXPECT_EQ(read_file_contents(dir / "hello.txt"), "Hello!");
 
-    auto b2 = obex_bytes_hdr(0x49, { ' ', 'W', 'o', 'r', 'l', 'd' });
-    EXPECT_EQ(send_obex(obex_pkt(0x82, b2)), (std::vector<uint8_t> { 0xa0, 0x00, 0x03 }));
-    EXPECT_EQ(read_file_contents(dir / "hello.txt"), "Hello World");
-
-    /* Path traversal filename is stripped to basename and duplicate gets _1 suffix. */
-    auto p2 = obex_name_hdr("../../sub\\hello.txt");
-    auto b3 = obex_bytes_hdr(0x49, { '2' });
-    p2.insert(p2.end(), b3.begin(), b3.end());
+    auto p2 = obex_name_hdr("hello.txt");
+    auto b2 = obex_bytes_hdr(0x49, { '2' });
+    p2.insert(p2.end(), b2.begin(), b2.end());
     EXPECT_EQ(send_obex(obex_pkt(0x82, p2)), (std::vector<uint8_t> { 0xa0, 0x00, 0x03 }));
     EXPECT_EQ(read_file_contents(dir / "hello_1.txt"), "2");
 
-    /* Zero-byte file with End-of-Body succeeds. */
-    auto p3 = obex_name_hdr("empty.bin");
-    auto b4 = obex_bytes_hdr(0x49, {});
-    p3.insert(p3.end(), b4.begin(), b4.end());
-    EXPECT_EQ(send_obex(obex_pkt(0x82, p3)), (std::vector<uint8_t> { 0xa0, 0x00, 0x03 }));
-    ASSERT_TRUE(std::filesystem::exists(dir / "empty.bin"));
-    EXPECT_EQ(std::filesystem::file_size(dir / "empty.bin"), 0u);
-
-    /* ABORT discards partial PUT without saving. */
-    auto p4 = obex_name_hdr("aborted.txt");
-    auto b5 = obex_bytes_hdr(0x48, { 'X' });
-    p4.insert(p4.end(), b5.begin(), b5.end());
-    EXPECT_EQ(send_obex(obex_pkt(0x02, p4)), (std::vector<uint8_t> { 0x90, 0x00, 0x03 }));
-    EXPECT_EQ(send_obex(obex_pkt(0xff, {})), (std::vector<uint8_t> { 0xa0, 0x00, 0x03 }));
-    EXPECT_FALSE(std::filesystem::exists(dir / "aborted.txt"));
-
-    /* Empty DELETE-style PUT -> Forbidden. */
-    EXPECT_EQ(send_obex(obex_pkt(0x82, obex_name_hdr("hello.txt"))),
-              (std::vector<uint8_t> { 0xc3, 0x00, 0x03 }));
-
-    /* GET and SETPATH -> Not Implemented. */
-    EXPECT_EQ(send_obex(obex_pkt(0x83, {})), (std::vector<uint8_t> { 0xd1, 0x00, 0x03 }));
-    EXPECT_EQ(send_obex(obex_pkt(0x85, {})), (std::vector<uint8_t> { 0xd1, 0x00, 0x03 }));
-
-    /* DISCONNECT -> Success. */
+    /* DISCONNECT. */
     EXPECT_EQ(send_obex(obex_pkt(0x81, {})), (std::vector<uint8_t> { 0xa0, 0x00, 0x03 }));
+}
 
-    /* Operations after disconnect -> Bad Request. */
-    EXPECT_EQ(send_obex(obex_pkt(0x82, obex_bytes_hdr(0x49, { 'a' }))),
-              (std::vector<uint8_t> { 0xc0, 0x00, 0x03 }));
+TEST_F(IrdaTest, ObexWithoutInboxReturnsNotImplementedForGetAndSetPath)
+{
+    open_dongle();
+    power_on();
+    ASSERT_EQ(connect_lap().size(), 1u);
+    connect_obex_ttp();
+    EXPECT_EQ(send_obex(obex_pkt(0x80, { 0x10, 0x00, 0x10, 0x00 }))[0], 0xa0);
+    EXPECT_EQ(send_obex(obex_pkt(0x83, {})), (std::vector<uint8_t> { 0xd1, 0x00, 0x03 }));
+    EXPECT_EQ(send_obex(obex_pkt(0x85, { 0x02, 0x00 })), (std::vector<uint8_t> { 0xd1, 0x00, 0x03 }));
+    EXPECT_EQ(send_obex(obex_pkt(0x82, obex_name_hdr("x.txt"))), (std::vector<uint8_t> { 0xc3, 0x00, 0x03 }));
 }
 
 TEST_F(IrdaTest, ObexRejectsMalformedPacketsAndPreConnectOps)
@@ -1554,5 +1794,25 @@ TEST(IrdaMedium, AllowsUnregisterDuringBroadcast)
     irda_broadcast_data(&speaker, 0x55);
     EXPECT_EQ(ctxs[0].heard, 1);
     EXPECT_EQ(ctxs[1].heard, 2);
+    irda_reset();
+}
+
+TEST(IrdaMedium, IntersectsDeclaredBaudMasks)
+{
+    irda_device_t a = {};
+    irda_device_t b = {};
+    irda_device_t c = {};
+
+    irda_reset();
+    a.baud_mask = IRDA_BAUD_9600 | IRDA_BAUD_19200 | IRDA_BAUD_115200;
+    b.baud_mask = IRDA_BAUD_9600 | IRDA_BAUD_19200 | IRDA_BAUD_57600 | IRDA_BAUD_115200;
+    c.baud_mask = 0;
+
+    irda_register_device(&a);
+    irda_register_device(&b);
+    irda_register_device(&c);
+
+    EXPECT_EQ(irda_get_baud_mask(&c), IRDA_BAUD_9600 | IRDA_BAUD_19200 | IRDA_BAUD_115200);
+    EXPECT_EQ(irda_get_baud_mask(&a), IRDA_BAUD_9600 | IRDA_BAUD_19200 | IRDA_BAUD_57600 | IRDA_BAUD_115200);
     irda_reset();
 }

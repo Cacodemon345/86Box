@@ -62,7 +62,10 @@ if(BUILD_TESTING)
     add_executable(irda_tests
         irda_test.cpp
         ../../src/irda.c
+        ../../src/device/ir_actisys.c
         ../../src/device/ir_esi9680.c
+        ../../src/device/ir_hpsir.c
+        ../../src/device/ir_tekram.c
         ../../src/device/irda_obex.c
         ../../src/device/serial_backend.c
         ../../src/device/serial_host.c

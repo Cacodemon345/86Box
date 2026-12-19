@@ -83,6 +83,10 @@ static const struct {
     { &char_fujinet_com_device },
     { &char_midi_com_device },
     { &esi9680_device },
+    { &actisys_ir220l_device },
+    { &actisys_ir220l_plus_device },
+    { &tekram_ir210b_device },
+    { &hpsir_device },
 #ifdef USE_AUTOMATION
     { &char_automation_com_device },
 #endif
